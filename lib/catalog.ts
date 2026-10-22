@@ -3,6 +3,7 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import type { Market } from "@/lib/market";
 import { getProductDisplayTitle } from "@/lib/product-display";
+import { PRODUCT_CATEGORY_SLUGS } from "@/lib/product-categories";
 import { imageDedupeKey } from "@/lib/product-gallery-images";
 import { isDisplayableColorMaterialOption, publicTextureImageUrl } from "@/lib/product-color-material-options";
 import { publicProductAttributes, type PublicProductAttributeValue } from "@/lib/public-product-attributes";
@@ -74,6 +75,26 @@ const offerSelect = {
 } satisfies Prisma.ProductMarketOfferSelect;
 
 type PublicOfferRow = Prisma.ProductMarketOfferGetPayload<{ select: typeof offerSelect }>;
+
+// API-only bounds. Existing storefront queries retain their current behavior.
+const apiOfferSelect = {
+  ...offerSelect,
+  variants: { ...offerSelect.variants, take: 201 },
+  product: { select: {
+    ...offerSelect.product.select,
+    images: { ...offerSelect.product.select.images, take: 30 },
+    colorMaterialOptions: { ...offerSelect.product.select.colorMaterialOptions, take: 61 },
+    variants: { ...offerSelect.product.select.variants, take: 201 },
+  } },
+} satisfies Prisma.ProductMarketOfferSelect;
+
+function toApiCatalogProduct(offer: PublicOfferRow) {
+  // Do not silently resolve a different default variant if a relation exceeds its limit.
+  if (offer.variants.length > 200 || offer.product.variants.length > 200 || offer.product.colorMaterialOptions.length > 60) {
+    throw new Error("Catalog relation limit exceeded");
+  }
+  return toPublicProduct(offer);
+}
 
 export interface CatalogProduct {
   id: string;
@@ -255,20 +276,28 @@ export async function getCollectionProducts({ market = "BR", take = 12 }: { mark
   return [...sofas, ...otherProducts].map(toPublicProduct);
 }
 
-export async function listProducts(filters: ProductFilters, market: Market) {
-  const where = publicWhere(filters, market);
+export async function listProducts(filters: ProductFilters, market: Market, options: { publicApi?: boolean; sofas?: boolean } = {}) {
+  const where: Prisma.ProductMarketOfferWhereInput = {
+    ...publicWhere(filters, market),
+    ...(options.sofas ? { AND: [sofaProductMatch] } : {}),
+  };
   const skip = (filters.page - 1) * filters.pageSize;
+  const orderBy = productOrder(filters.sort);
+  if (options.publicApi) {
+    if (filters.sort === "relevance") orderBy.push({ createdAt: "desc" });
+    orderBy.push({ id: "asc" });
+  }
   const [products, total, brands] = await Promise.all([
-    db.productMarketOffer.findMany({ where, select: offerSelect, orderBy: productOrder(filters.sort), skip, take: filters.pageSize }),
+    db.productMarketOffer.findMany({ where, select: options.publicApi ? apiOfferSelect : offerSelect, orderBy, skip, take: filters.pageSize }),
     db.productMarketOffer.count({ where }),
-    db.brand.findMany({
+    options.publicApi ? Promise.resolve([]) : db.brand.findMany({
       where: { products: { some: { active: true, archivedAt: null, offers: { some: { market, active: true, sellingPrice: { not: null }, availability: { not: "REMOVED" } } }, ...(filters.category ? { category: { slug: filters.category } } : {}) } } },
       select: { name: true, slug: true, _count: { select: { products: true } } },
       orderBy: { name: "asc" },
     }),
   ]);
   return {
-    products: products.map(toPublicProduct),
+    products: products.map(options.publicApi ? toApiCatalogProduct : toPublicProduct),
     total,
     brands: brands.map((brand) => ({ ...brand, _count: { products: brand._count.products } })),
     totalPages: Math.max(1, Math.ceil(total / filters.pageSize)),
@@ -282,12 +311,24 @@ export async function getCategory(slug: string, market?: Market) {
   });
 }
 
-export async function getProductBySlug({ slug, market }: { slug: string; market: Market }) {
+export async function getProductBySlug({ slug, market, publicApi = false }: { slug: string; market: Market; publicApi?: boolean }) {
   const product = await db.productMarketOffer.findFirst({
     where: { slug, market, active: true, sellingPrice: { not: null }, availability: { not: "REMOVED" }, product: { active: true, archivedAt: null } },
-    select: offerSelect,
+    select: publicApi ? apiOfferSelect : offerSelect,
   });
-  return product ? toPublicProduct(product) : null;
+  return product ? (publicApi ? toApiCatalogProduct(product) : toPublicProduct(product)) : null;
+}
+
+export async function getPublicCatalogCategories(filters: ProductFilters) {
+  return db.category.findMany({
+    where: {
+      slug: { in: [...PRODUCT_CATEGORY_SLUGS] },
+      products: { some: { active: true, archivedAt: null, offers: { some: publicWhere(filters, "BR") } } },
+    },
+    select: { id: true, name: true, slug: true },
+    orderBy: { name: "asc" },
+    take: PRODUCT_CATEGORY_SLUGS.length,
+  });
 }
 
 export async function getEquivalentProductSlug({ productId, market }: { productId: string; market: Market }) {
