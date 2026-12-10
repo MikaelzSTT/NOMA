@@ -2583,6 +2583,15 @@
     border-radius: 0.78rem;
   }
 
+  .storeProductImage img {
+    object-fit: contain;
+    object-position: center;
+  }
+
+  .storeProductCard:hover .storeProductImage img {
+    transform: none;
+  }
+
   .storeImageBadges {
     top: 0.45rem;
     right: 0.45rem;
