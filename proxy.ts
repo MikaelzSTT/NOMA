@@ -84,6 +84,7 @@ export const config = {
 
 function shouldTrackPublicStoreRequest(request: NextRequest) {
   if (request.method !== "GET") return false;
+  if (request.headers.get("x-noma-return-gateway") === "1") return false;
   if (!marketFromPath(request.nextUrl.pathname)) return false;
   if (shouldBypassPublicMaintenance(request.nextUrl.pathname)) return false;
   if (request.headers.get("rsc")) return false;

@@ -1,0 +1,11 @@
+# Copy this file to config/dev-db.local only after the isolated database setup
+# is authorized. Keep values unquoted and use only URL-safe secrets.
+NOMA_DEV_DB_MARKER=noma-isolated-development-v1
+NOMA_DEV_DB_HOST=127.0.0.1
+NOMA_DEV_DB_PORT=55432
+NOMA_DEV_DB_NAME=noma_commercial_dev
+NOMA_DEV_DB_USER=noma_dev
+NOMA_DEV_DB_PASSWORD=replace-with-64-hex-characters
+NOMA_DEV_ORDER_STATUS_TOKEN_SECRET=replace-with-64-hex-characters
+NOMA_DEV_DB_DATA_DIR=.runtime/noma-dev-db/postgres-14
+NOMA_DEV_DB_SOCKET_DIR=.runtime/noma-dev-db/socket

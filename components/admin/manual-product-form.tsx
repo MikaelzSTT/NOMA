@@ -6,6 +6,7 @@ import { createManualProductAction } from "@/app/admin/actions";
 import { OfferVariantFields, type AdminOfferVariant } from "@/components/admin/offer-variant-fields";
 import { ProductColorMaterialFields } from "@/components/admin/product-color-material-fields";
 import { ProductImageManager } from "@/components/admin/product-image-manager";
+import { RoomPreviewImageField } from "@/components/admin/room-preview-image-field";
 import { MANUAL_SUPPLIER_OPTION_PREFIX } from "@/lib/admin/manual-product-constants";
 import { previewToOfferVariants } from "@/lib/admin/url-preview-to-variants";
 import { MARKET_CONFIG, MARKETS, type Market } from "@/lib/market";
@@ -94,14 +95,15 @@ export function ManualProductForm({ suppliers }: { suppliers: SupplierOption[] }
   }
 
   function applyPreview(product: ProductUrlImportPreview) {
-    const nextSourceUrl = product.canonicalUrl ?? product.sourceUrl;
+    const isMercadoLivre = product.extraction.adapter === "mercado-livre";
+    const nextSourceUrl = isMercadoLivre ? product.sourceUrl : product.canonicalUrl ?? product.sourceUrl;
     setSourceUrl(nextSourceUrl);
     setProductUrl(nextSourceUrl);
     if (product.title) updateTitle(product.title);
     setCategory(resolveProductCategory({ title: product.title ?? title, category: product.category }) ?? "");
-    if (product.brand) setBrand(product.brand);
-    if (product.description) setDescription(product.description);
-    if (product.images.length) setImages(product.images.map((image) => image.url));
+    if (product.brand || isMercadoLivre) setBrand(product.brand ?? "");
+    if (product.description || isMercadoLivre) setDescription(product.description ?? "");
+    if (product.images.length || isMercadoLivre) setImages(product.images.map((image) => image.url));
     const nextVariants = previewToOfferVariants(product, currency);
     if (nextVariants.length) {
       setVariants(nextVariants);
@@ -159,6 +161,7 @@ export function ManualProductForm({ suppliers }: { suppliers: SupplierOption[] }
         </div>
         <label className="admin-field">Descrição<textarea name="description" rows={6} maxLength={30000} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
         <ProductImageManager key={images.join("\n")} initialImages={images} required />
+        <RoomPreviewImageField />
       </section>
 
       <ProductColorMaterialFields />

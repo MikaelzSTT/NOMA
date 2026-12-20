@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { CheckCircle2, Clock3, RotateCcw, XCircle } from "lucide-react";
 import { GoogleAdsPurchaseConversion } from "@/components/analytics/google-tracking";
+import { orderStatusCookieName } from "@/lib/order-status";
 import { getPublicOrder, reconcileMercadoPagoReturn } from "@/lib/orders";
 import { formatDate, formatMoney } from "@/lib/utils";
 
@@ -20,21 +22,19 @@ export async function PedidoStatus({
     try {
       const result = await reconcileMercadoPagoReturn(orderNumber, mercadoPagoPaymentId);
       console.info("[Mercado Pago return] reconciliation", JSON.stringify({
-        orderNumber,
-        paymentId: mercadoPagoPaymentId,
         updated: result.updated,
         reason: "reason" in result ? result.reason : null,
       }));
     } catch (error) {
       console.error("[Mercado Pago return] reconciliation failed", JSON.stringify({
-        orderNumber,
-        paymentId: mercadoPagoPaymentId,
         error: error && typeof error === "object" && "code" in error ? String(error.code) : "unknown",
       }));
     }
   }
 
-  const order = await getPublicOrder(orderNumber);
+  const cookieStore = await cookies();
+  const statusAccessToken = cookieStore.get(orderStatusCookieName(orderNumber))?.value;
+  const order = await getPublicOrder(orderNumber, statusAccessToken);
   if (!order || order.market !== "BR") notFound();
   const content = contentFor(order.paymentStatus, state);
   const Icon = content.icon;

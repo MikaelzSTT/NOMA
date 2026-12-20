@@ -39,6 +39,23 @@ const connectSources = [
     ]
     : []),
 ];
+export function publicHttpsOrigin(value: string | undefined) {
+  try {
+    const url = new URL(value ?? "");
+    return url.protocol === "https:"
+      && !url.username
+      && !url.password
+      && url.pathname === "/"
+      && !url.search
+      && !url.hash
+      ? url.origin
+      : null;
+  } catch {
+    return null;
+  }
+}
+const publicSiteOrigin = publicHttpsOrigin(process.env.NEXT_PUBLIC_SITE_URL);
+const formActionSources = ["'self'", ...(publicSiteOrigin ? [publicSiteOrigin] : [])];
 const contentSecurityPolicy = [
   "default-src 'self'",
   `script-src ${scriptSources.join(" ")}`,
@@ -50,7 +67,7 @@ const contentSecurityPolicy = [
   "object-src 'none'",
   "frame-ancestors 'none'",
   "base-uri 'self'",
-  "form-action 'self'",
+  `form-action ${formActionSources.join(" ")}`,
 ].join("; ");
 
 const nextConfig: NextConfig = {

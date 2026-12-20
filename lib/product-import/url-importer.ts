@@ -1,6 +1,7 @@
 import "server-only";
 import dns from "node:dns/promises";
 import net from "node:net";
+import { assertMercadoLivreProductUrl, isMercadoLivreUrl, MercadoLivreImportError, parseMercadoLivreHtml, previewMercadoLivreProduct } from "@/lib/product-import/mercado-livre";
 import { colchoesAcordeBemAdapter } from "@/lib/product-import/adapters/colchoes-acorde-bem";
 import { sleepHouseAdapter } from "@/lib/product-import/adapters/sleep-house";
 import {
@@ -47,6 +48,7 @@ export class ProductUrlImportError extends Error {
 }
 
 export function safeProductUrlImportError(error: unknown) {
+  if (error instanceof MercadoLivreImportError) return { error: error.name, code: error.code };
   if (error instanceof ProductUrlImportError) {
     return { error: error.name, code: error.code, ...error.details };
   }
@@ -55,6 +57,7 @@ export function safeProductUrlImportError(error: unknown) {
 
 export async function previewProductFromUrl(rawUrl: string): Promise<ProductUrlImportPreview> {
   const initialUrl = await validatePublicProductUrl(rawUrl);
+  if (isMercadoLivreUrl(initialUrl)) return previewMercadoLivreProduct(initialUrl, fetchHtml);
   const initialAdapter = findAdapter(initialUrl);
   let fetched: { url: URL; html: string };
   try {
@@ -102,6 +105,7 @@ export async function validatePublicProductUrl(rawUrl: string) {
 }
 
 export function parseProductHtml(html: string, url: URL): ProductUrlImportPreview {
+  if (isMercadoLivreUrl(url)) return parseMercadoLivreHtml(html, url);
   const meta = readMeta(html);
   const canonicalUrl = extractCanonicalUrl(html, url) ?? firstMeta(meta, ["og:url"]);
   const fromJsonLd = extractJsonLdProduct(html, url);
@@ -309,6 +313,7 @@ function emptyPreview(url: URL, canonicalUrl?: string): ProductUrlImportPreview 
 async function fetchHtml(initialUrl: URL) {
   let url = initialUrl;
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect += 1) {
+    if (isMercadoLivreUrl(url)) assertMercadoLivreProductUrl(url);
     await validatePublicProductUrl(url.toString());
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -328,13 +333,19 @@ async function fetchHtml(initialUrl: URL) {
         url = await validatePublicProductUrl(new URL(location, url).toString());
         continue;
       }
-      if (!response.ok) throw new ProductUrlImportError("fetch-failed", { stage: "html-fetch", hostname: url.hostname, upstreamStatus: response.status });
+      if (!response.ok) {
+        if (isMercadoLivreUrl(url) && [401, 403].includes(response.status)) throw new MercadoLivreImportError("verification-required");
+        if (isMercadoLivreUrl(url) && response.status === 429) throw new MercadoLivreImportError("rate-limited");
+        if (isMercadoLivreUrl(url) && response.status === 404) throw new MercadoLivreImportError("product-not-found");
+        throw new ProductUrlImportError("fetch-failed", { stage: "html-fetch", hostname: url.hostname, upstreamStatus: response.status });
+      }
       const contentType = response.headers.get("content-type") ?? "";
       if (contentType && !/html|text\/plain|application\/xhtml\+xml/i.test(contentType)) {
         throw new ProductUrlImportError("invalid-response", { stage: "html-fetch", hostname: url.hostname, upstreamStatus: response.status });
       }
       return { url, html: await readLimitedText(response) };
     } catch (error) {
+      if (error instanceof MercadoLivreImportError) throw error;
       if (error instanceof ProductUrlImportError) throw error;
       throw new ProductUrlImportError("fetch-failed", { stage: "html-fetch", hostname: url.hostname });
     } finally {

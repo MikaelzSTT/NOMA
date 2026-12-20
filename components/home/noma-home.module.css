@@ -925,6 +925,7 @@
 }
 
 .productsSection {
+  padding-bottom: clamp(4rem, 6vw, 6rem);
   background: #fff;
 }
 
@@ -1796,9 +1797,9 @@
 
 .footerMain {
   display: grid;
-  padding-bottom: 6rem;
-  grid-template-columns: 1.4fr 1fr;
-  gap: 4rem;
+  padding-bottom: clamp(4rem, 7vw, 7rem);
+  grid-template-columns: minmax(12rem, 0.8fr) minmax(0, 2.2fr);
+  gap: clamp(3rem, 6vw, 7rem);
 }
 
 .footerMark {
@@ -1806,7 +1807,7 @@
   font-size: 3.6rem;
 }
 
-.footerMain > div:first-child > p {
+.footerIntro > p {
   margin-top: 1.8rem;
   color: rgba(248, 246, 241, 0.57);
   font-size: 0.8rem;
@@ -1815,8 +1816,8 @@
 
 .footerLinks {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 2rem;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(1.5rem, 2.5vw, 3rem);
 }
 
 .footerLinks > div {
@@ -1834,20 +1835,41 @@
   text-transform: uppercase;
 }
 
-.footerLinks a {
+.footerLinks a,
+.footerLinks span,
+.footerPaymentProvider {
   display: flex;
   width: fit-content;
   align-items: center;
   gap: 0.4rem;
   font-family: var(--font-display), var(--font-geist-sans), Arial, sans-serif;
-  font-size: 1rem;
+  font-size: 0.92rem;
   font-weight: 520;
   letter-spacing: -0.02em;
+  line-height: 1.35;
+}
+
+.footerLinks a {
   transition: color 250ms ease;
+}
+
+.footerLinks span {
+  color: rgba(248, 246, 241, 0.6);
+}
+
+.footerPaymentNote {
+  max-width: 13rem;
+  color: rgba(248, 246, 241, 0.5);
+  font-size: 0.75rem;
+  line-height: 1.6;
 }
 
 .footerLinks a:hover {
   color: #b99075;
+}
+
+.footerCompanyDetails {
+  min-height: 2rem;
 }
 
 .footerBottom {
@@ -1856,13 +1878,8 @@
   border-top: 1px solid rgba(248, 246, 241, 0.18);
   justify-content: space-between;
   color: rgba(248, 246, 241, 0.45);
-  font-size: 0.57rem;
-  letter-spacing: 0.08em;
-}
-
-.footerBottom > div {
-  display: flex;
-  gap: 2.5rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.02em;
 }
 
 .home [data-reveal] {
@@ -2145,7 +2162,13 @@
   }
 
   .footerMain {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr;
+    gap: 3rem;
+  }
+
+  .footerLinks {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 3rem;
   }
 }
 
@@ -2846,8 +2869,7 @@
 
   .footerMain {
     padding-bottom: 4rem;
-    grid-template-columns: 1fr;
-    gap: 4rem;
+    gap: 3rem;
   }
 
   .footerMark {
@@ -2859,9 +2881,8 @@
     gap: 1rem;
   }
 
-  .footerBottom > div {
-    justify-content: space-between;
-    gap: 1rem;
+  .footerBottom a {
+    width: fit-content;
   }
 }
 

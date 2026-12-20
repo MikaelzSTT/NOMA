@@ -102,6 +102,17 @@ export function equivalentStaticPath(pathname: string, target: Market) {
   if (segment === sourceConfig.searchSegment) return `${targetConfig.path}/${targetConfig.searchSegment}`;
   if (segment === sourceConfig.categorySegment && parts[0]) return `${targetConfig.path}/${targetConfig.categorySegment}/${parts[0]}`;
   if (segment === sourceConfig.collectionsSegment) return `${targetConfig.path}/${targetConfig.collectionsSegment}`;
+  const informationSegments: Record<string, string> = {
+    sobre: "about", contato: "contact", atendimento: "support", "acompanhe-pedido": "track-order",
+    "perguntas-frequentes": "faq", "trocas-e-devolucoes": "returns", privacidade: "privacy",
+    "termos-de-uso": "terms", "entregas-e-fretes": "shipping", "seguranca-e-pagamento": "security-and-payment",
+  };
+  if (!parts.length) {
+    const equivalent = target === "US"
+      ? informationSegments[segment]
+      : Object.entries(informationSegments).find(([, usSegment]) => usSegment === segment)?.[0];
+    if (equivalent) return `${targetConfig.path}/${equivalent}`;
+  }
   if (segment === "sobre") return targetConfig.path;
   if (segment === "about") return targetConfig.path;
   return targetConfig.path;

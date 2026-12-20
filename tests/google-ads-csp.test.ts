@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
-import nextConfig from "@/next.config";
+import nextConfig, { publicHttpsOrigin } from "@/next.config";
 
 describe("CSP do Google Ads", () => {
+  it("aceita somente uma origem HTTPS limpa para a ponte de retorno", () => {
+    expect(publicHttpsOrigin("https://return.example.test")).toBe("https://return.example.test");
+    expect(publicHttpsOrigin("https://return.example.test/path?ignored=1")).toBeNull();
+    expect(publicHttpsOrigin("http://return.example.test")).toBeNull();
+    expect(publicHttpsOrigin("https://user:password@return.example.test")).toBeNull();
+    expect(publicHttpsOrigin("not-a-url")).toBeNull();
+  });
+
   it("libera os endpoints necessarios para a conversao e o Tag Assistant", async () => {
     const rules = await nextConfig.headers?.();
     const policy = rules?.[0]?.headers.find(

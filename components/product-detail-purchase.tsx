@@ -8,6 +8,8 @@ import { ProductGallery } from "@/components/product-gallery";
 import { ProductColorMaterialSelector } from "@/components/product-color-material-selector";
 import { ProductVariantSelector } from "@/components/product-variant-selector";
 import { Rating } from "@/components/rating";
+import { ProductRoomPreview } from "@/components/product-room-preview";
+import { ASSISTED_PURCHASE_WHATSAPP_URL } from "@/lib/assisted-purchase-contact";
 import { requiresAssistedPurchase as priceRequiresAssistedPurchase } from "@/lib/assisted-purchase-policy";
 import type { CatalogProductColorMaterialOption, CatalogProductVariant } from "@/lib/catalog";
 import type { Market } from "@/lib/market";
@@ -21,6 +23,7 @@ interface ProductDetailPurchaseProps {
   productSlug: string;
   categorySlug: ProductCategorySlug;
   images: Array<{ id: string; url: string; alt: string | null }>;
+  roomPreviewImage?: string | null;
   name: string;
   brandLabel: string;
   shortDescription: string | null;
@@ -48,6 +51,7 @@ export function ProductDetailPurchase({
   productSlug,
   categorySlug,
   images,
+  roomPreviewImage,
   name,
   brandLabel,
   shortDescription,
@@ -111,6 +115,7 @@ export function ProductDetailPurchase({
         />
         <div className={styles.rating}><Rating value={rating} count={reviewCount} market={market} /></div>
         {shortDescription && <p className={styles.description}>{shortDescription}</p>}
+        {roomPreviewImage && <ProductRoomPreview imageUrl={roomPreviewImage} productName={name} productSlug={productSlug} market={market} />}
         <ProductVariantSelector
           market={market}
           variants={variants}
@@ -227,7 +232,7 @@ export function ProductDetailPurchase({
 
     idempotencyKeyRef.current = idempotencyKeyRef.current ?? createIdempotencyKey();
     try {
-      const response = await fetch("/api/checkout/mercado-pago", {
+      const response = await fetch("/api/web/checkout/mercado-pago", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -253,6 +258,7 @@ export function ProductDetailPurchase({
           productSlug,
           variantId: selectedVariantId,
         });
+        if (submitMercadoPagoReturnSession(payload)) return;
         window.location.assign(payload.redirectUrl);
         return;
       }
@@ -278,7 +284,7 @@ export function ProductDetailPurchase({
   function handleAssistedPurchase() {
     // Open synchronously before tracking so tags cannot delay or block user activation.
     window.open(
-      "https://wa.me/5511993595887?text=Ol%C3%A1%2C%20vim%20pelo%20site%20da%20NOMA%20e%20gostaria%20de%20atendimento.",
+      ASSISTED_PURCHASE_WHATSAPP_URL,
       "_blank",
       "noopener,noreferrer",
     );
@@ -362,8 +368,8 @@ const emptyShippingAddress = {
 };
 
 type CheckoutApiResponse =
-  | { type: "checkout"; redirectUrl: string; orderNumber: string }
-  | { type: "assisted_purchase"; message: string; reason: string }
+  | { type: "checkout"; redirectUrl: string; orderNumber: string; statusAccessToken?: string }
+  | { type: "assisted_purchase"; message: string; reason: string; assistance: { channel: "whatsapp"; url: string } }
   | { type: "error"; message: string; error: string };
 
 type ShippingQuoteOption = {
@@ -383,6 +389,42 @@ type ShippingQuoteApiResponse =
   | { type: "error"; message: string; error: string };
 
 type ShippingAddressState = typeof emptyShippingAddress;
+
+function submitMercadoPagoReturnSession(checkout: Extract<CheckoutApiResponse, { type: "checkout" }>) {
+  const publicBaseUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  if (!publicBaseUrl || !checkout.statusAccessToken) return false;
+
+  let publicOrigin: URL;
+  try {
+    publicOrigin = new URL(publicBaseUrl);
+  } catch {
+    return false;
+  }
+  if (publicOrigin.protocol !== "https:" || publicOrigin.origin === window.location.origin) return false;
+  if (!/^BR[0-9A-F]{16}$/.test(checkout.orderNumber)) return false;
+  if (!/^noma_ord_[A-Za-z0-9_-]{43}$/.test(checkout.statusAccessToken)) return false;
+
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = new URL(
+    `/api/orders/${checkout.orderNumber}/return-session`,
+    publicOrigin,
+  ).toString();
+  form.hidden = true;
+  appendHiddenField(form, "status_access_token", checkout.statusAccessToken);
+  appendHiddenField(form, "redirect_url", checkout.redirectUrl);
+  document.body.append(form);
+  form.submit();
+  return true;
+}
+
+function appendHiddenField(form: HTMLFormElement, name: string, value: string) {
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = name;
+  input.value = value;
+  form.append(input);
+}
 
 function createIdempotencyKey() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;

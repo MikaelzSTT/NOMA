@@ -1,0 +1,10 @@
+# Template inerte. Copie para config/mercado-pago-test.local somente depois de
+# obter e conferir as credenciais na aba Testes da aplicacao correta.
+# O arquivo local deve ter permissao 600. Nao use aspas nem espacos nos valores.
+NOMA_MP_TEST_MARKER=noma-mercado-pago-test-v1
+NOMA_MP_TEST_CREDENTIAL_SOURCE=developers-test-credentials-tab
+NOMA_MP_TEST_APPLICATION_ID=REPLACE_WITH_TEST_APPLICATION_ID
+NOMA_MP_TEST_SELLER_USER_ID=REPLACE_WITH_TEST_SELLER_USER_ID
+NOMA_MP_TEST_ACCESS_TOKEN=REPLACE_WITH_TEST_ACCESS_TOKEN
+NOMA_MP_TEST_WEBHOOK_SECRET=REPLACE_WITH_TEST_WEBHOOK_SECRET
+NOMA_MP_TEST_PUBLIC_BASE_URL=REPLACE_WITH_AUTHORIZED_HTTPS_ORIGIN

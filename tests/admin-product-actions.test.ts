@@ -61,7 +61,11 @@ describe("updateInternalProductAction", () => {
     vi.clearAllMocks();
   });
 
-  it("permite edição de produto manual com prazo vazio e persiste null", async () => {
+  it.each([
+    { label: "campo ausente", submitted: undefined, saved: undefined },
+    { label: "imagem configurada", submitted: " /images/room-previews/sofa.webp ", saved: "/images/room-previews/sofa.webp" },
+    { label: "imagem removida", submitted: "", saved: null },
+  ])("permite prazo vazio e salva o preview no produto com $label", async ({ submitted, saved }) => {
     const formData = new FormData();
     formData.set("id", "product-1");
     formData.set("market", "BR");
@@ -81,6 +85,7 @@ describe("updateInternalProductAction", () => {
     formData.set("pricingRuleType", "");
     formData.set("pricingRuleValue", "");
     formData.set("images", "https://cdn.example.com/cadeira.jpg");
+    if (submitted !== undefined) formData.set("roomPreviewImage", submitted);
     formData.set("hasColorMaterialOptions", "true");
     formData.set("colorMaterialOptionsJson", JSON.stringify([
       { colorHex: "#B56E3D" },
@@ -125,6 +130,11 @@ describe("updateInternalProductAction", () => {
         estimatedDeliveryMaxDays: null,
       }),
     }));
+    const [productWrite] = mocks.transaction.product.update.mock.lastCall as unknown as [{ data: Record<string, unknown> }];
+    const [offerWrite] = mocks.transaction.productMarketOffer.update.mock.lastCall as unknown as [{ data: Record<string, unknown> }];
+    if (saved === undefined) expect(productWrite.data).not.toHaveProperty("roomPreviewImage");
+    else expect(productWrite.data).toHaveProperty("roomPreviewImage", saved);
+    expect(offerWrite.data).not.toHaveProperty("roomPreviewImage");
     const createManyCall = mocks.transaction.productMarketOfferVariant.createMany.mock.calls.at(-1) as unknown as [{ data: Array<Record<string, unknown>> }] | undefined;
     const variantWrite = createManyCall?.[0].data[0];
     expect(variantWrite).toMatchObject({ sku: "SKU-1-A", salePrice: 2200, stock: 4 });

@@ -15,50 +15,58 @@ type MercadoPagoWebhookBody = {
 export async function POST(request: NextRequest) {
   let body: MercadoPagoWebhookBody = {};
   try {
-    body = await request.json();
+    const parsed = await request.json();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
   } catch {
     // IPN legado pode enviar apenas query string, sem corpo JSON.
   }
 
   const notification = extractMercadoPagoNotification(request, body);
-  if (!notification.isPayment) {
-    logNotification(notification, { updated: false, reason: "non_payment_notification" });
-    return NextResponse.json({ received: true, ignored: true });
+  if (notification.idError) {
+    logNotification(notification, { updated: false, reason: notification.idError });
+    return NextResponse.json({ received: false, reason: notification.idError }, { status: 400 });
   }
   if (!notification.paymentId) {
-    logNotification(notification, { updated: false, reason: "missing_payment_id" });
-    return NextResponse.json({ received: false, reason: "missing_payment_id" }, { status: 400 });
+    logNotification(notification, { updated: false, reason: "missing_data_id" });
+    return NextResponse.json({ received: false, reason: "missing_data_id" }, { status: 400 });
   }
-  if (!/^\d{1,32}$/.test(notification.paymentId)) {
+  if (notification.isPayment && !/^\d{1,32}$/.test(notification.paymentId)) {
     logNotification(notification, { updated: false, reason: "invalid_payment_id" });
     return NextResponse.json({ received: false, reason: "invalid_payment_id" }, { status: 400 });
   }
 
-  if (notification.hasCompleteSignatureHeaders) {
-    const signature = verifyMercadoPagoWebhookSignature({
-      xSignature: request.headers.get("x-signature"),
-      xRequestId: request.headers.get("x-request-id"),
-      dataId: notification.paymentId,
-    });
+  const signature = verifyMercadoPagoWebhookSignature({
+    xSignature: request.headers.get("x-signature"),
+    xRequestId: request.headers.get("x-request-id"),
+    dataId: notification.paymentId,
+  });
 
-    if (!signature.verified) {
-      logNotification(notification, { updated: false, reason: signature.reason ?? "invalid_signature" });
-      return NextResponse.json({ received: false, reason: signature.reason }, { status: 401 });
-    }
-    notification.signature = "verified";
+  if (!signature.verified) {
+    logNotification(notification, { updated: false, reason: signature.reason ?? "invalid_signature" });
+    const status = signature.reason === "missing_secret" ? 503 : 401;
+    return NextResponse.json({ received: false, reason: signature.reason }, { status });
+  }
+  notification.signature = "verified";
+
+  if (!notification.isPayment) {
+    logNotification(notification, { updated: false, reason: "non_payment_notification" });
+    return NextResponse.json({ received: true, ignored: true });
   }
 
   try {
-    // Mesmo sem assinatura, nenhum status do payload e confiado. O ID serve
-    // somente para buscar e validar o pagamento na API autenticada do MP.
+    // O payload nao confirma status. Depois da assinatura valida, o ID serve
+    // somente para buscar e validar o pagamento na API autenticada.
     const result = await applyMercadoPagoPaymentUpdate(notification.paymentId);
     logNotification(notification, result);
+    if (["concurrent_payment_update", "missing_expected_seller", "payment_environment_unknown",
+      "missing_payment_update_date", "conflicting_payment_update"].includes(result.reason ?? "")) {
+      return NextResponse.json({ received: false, ...result }, { status: 503 });
+    }
     const status = result.reason === "invalid_payment_id" ? 400 : 200;
     return NextResponse.json({ received: true, ...result }, { status });
   } catch (error) {
     console.error("[Mercado Pago webhook] processing failed", JSON.stringify({
       format: notification.format,
-      paymentId: notification.paymentId,
       signature: notification.signature,
       error: safeMercadoPagoErrorLog(error),
     }));
@@ -71,6 +79,7 @@ type Notification = {
   topic: string | null;
   isPayment: boolean;
   paymentId: string | null;
+  idError: "duplicate_data_id" | "payment_id_mismatch" | null;
   hasAnySignatureHeader: boolean;
   hasCompleteSignatureHeaders: boolean;
   signature: "absent" | "incomplete" | "present" | "verified";
@@ -80,26 +89,36 @@ function extractMercadoPagoNotification(request: NextRequest, body: MercadoPagoW
   const search = request.nextUrl.searchParams;
   const topic = firstText(body.type, body.topic, search.get("type"), search.get("topic"))?.toLowerCase() ?? null;
   const action = firstText(body.action)?.toLowerCase() ?? null;
-  const modernId = firstText(search.get("data.id"), search.get("data_id"), body.data?.id);
-  const legacyId = firstText(
+  const queryDataIds = search.getAll("data.id");
+  const queryDataId = queryDataIds.length === 1 ? firstText(queryDataIds[0]) : null;
+  const bodyDataId = firstText(body.data?.id);
+  const alternateDataId = firstText(
+    search.get("data_id"),
     search.get("payment_id"),
     search.get("id"),
     body.payment_id,
-    body.id,
     paymentIdFromResource(search.get("resource") ?? body.resource ?? null),
   );
-  const paymentId = modernId ?? legacyId ?? null;
+  const idError = queryDataIds.length > 1
+    ? "duplicate_data_id" as const
+    : queryDataId && bodyDataId && queryDataId !== bodyDataId
+      ? "payment_id_mismatch" as const
+      : queryDataId && alternateDataId && queryDataId !== alternateDataId
+        ? "payment_id_mismatch" as const
+        : null;
+  const paymentId = queryDataId;
   const hasSignature = Boolean(request.headers.get("x-signature"));
   const hasRequestId = Boolean(request.headers.get("x-request-id"));
   const hasAnySignatureHeader = hasSignature || hasRequestId;
   const hasCompleteSignatureHeaders = hasSignature && hasRequestId;
-  const format = modernId ? "modern" : legacyId ? "legacy" : "unknown";
+  const format = queryDataId ? "modern" : alternateDataId || bodyDataId ? "legacy" : "unknown";
 
   return {
     format,
     topic,
     isPayment: topic === "payment" || Boolean(action?.startsWith("payment.")),
     paymentId,
+    idError,
     hasAnySignatureHeader,
     hasCompleteSignatureHeaders,
     signature: hasCompleteSignatureHeaders ? "present" : hasAnySignatureHeader ? "incomplete" : "absent",
@@ -124,8 +143,7 @@ function paymentIdFromResource(resource: string | null) {
 function logNotification(notification: Notification, result: { updated: boolean; reason?: string }) {
   console.info("[Mercado Pago webhook] processed notification", JSON.stringify({
     format: notification.format,
-    topic: notification.topic,
-    paymentId: notification.paymentId,
+    topic: notification.isPayment ? "payment" : "other",
     signature: notification.signature,
     updated: result.updated,
     reason: result.reason ?? null,

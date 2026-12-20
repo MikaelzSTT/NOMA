@@ -1,5 +1,5 @@
-import { createHmac } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash, createHmac } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   db: {
@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
       findUnique: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     shippingQuote: {
       findUnique: vi.fn(),
@@ -18,15 +19,29 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/db", () => ({ db: mocks.db }));
+vi.mock("@/lib/env", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/env")>();
+  return { ...actual, env: { ...actual.env, MERCADO_PAGO_SELLER_USER_ID: "654321" } };
+});
 
 import {
+  ASSISTED_PURCHASE_THRESHOLD,
   applyMercadoPagoPaymentUpdate,
   createMercadoPagoCheckout,
   getPublicOrder,
+  inspectMercadoPagoPaymentReconciliation,
   reconcileMercadoPagoReturn,
 } from "@/lib/orders";
-import { verifyMercadoPagoWebhookSignature } from "@/lib/mercado-pago";
-import type { MercadoPagoPreferenceInput } from "@/lib/mercado-pago";
+import { ASSISTED_PURCHASE_MINIMUM_BRL } from "@/lib/assisted-purchase-policy";
+import { isMercadoPagoCheckoutUrl, verifyMercadoPagoWebhookSignature } from "@/lib/mercado-pago";
+import type { MercadoPagoPayment, MercadoPagoPreferenceInput } from "@/lib/mercado-pago";
+
+const ORDER_STATUS_SECRET = "order-status-test-secret-with-at-least-32-bytes";
+const ORDER_STATUS_NONCE = Buffer.alloc(32, 7).toString("base64url");
+const ORDER_STATUS_TOKEN = `noma_ord_${createHmac("sha256", ORDER_STATUS_SECRET)
+  .update(`noma-order-status-v1:${ORDER_STATUS_NONCE}`)
+  .digest("base64url")}`;
+const ORDER_STATUS_TOKEN_HASH = createHash("sha256").update(ORDER_STATUS_TOKEN).digest("hex");
 
 describe("Mercado Pago Checkout Pro NOMA", () => {
   beforeEach(() => {
@@ -35,15 +50,21 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     mocks.db.order.findUnique.mockResolvedValue(null);
     mocks.db.order.create.mockImplementation(async ({ data }) => ({ id: "order-1", ...data }));
     mocks.db.order.update.mockImplementation(async ({ data }) => ({ ...orderFixture(), ...data }));
+    mocks.db.order.updateMany.mockResolvedValue({ count: 1 });
     mocks.db.shippingQuote.findUnique.mockResolvedValue(shippingQuoteFixture());
     mocks.db.shippingQuote.update.mockResolvedValue(shippingQuoteFixture());
     mocks.db.nomaPurchaseIntentEvent.create.mockResolvedValue({ id: "event-1" });
   });
 
-  it("produto BR valido cria Order e preferencia com preco do banco", async () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("checkout WEB preserva as paginas originais de retorno", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SITE_URL", "https://return-gateway.example.test");
     const createPreference = vi.fn(async (_input: MercadoPagoPreferenceInput) => {
       void _input;
-      return { id: "pref-1", init_point: "https://mp.test/checkout", sandbox_init_point: undefined };
+      return { id: "pref-1", init_point: mercadoPagoCheckoutUrl("checkout"), sandbox_init_point: undefined };
     });
 
     const result = await createMercadoPagoCheckout({
@@ -57,9 +78,19 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
       idempotencyKey: "idem-valid-0001",
       attributionCookie: "utm_source=google&gclid=abc123",
       sessionId: "session-1",
-    }, { createPreference, now: new Date("2026-09-03T12:00:00.000Z") });
+    }, {
+      channel: "WEB",
+      createPreference,
+      now: new Date("2026-09-03T12:00:00.000Z"),
+      orderStatusTokenSecret: ORDER_STATUS_SECRET,
+    });
 
-    expect(result).toEqual({ type: "checkout", orderNumber: expect.stringMatching(/^BR/), redirectUrl: "https://mp.test/checkout" });
+    expect(result).toMatchObject({
+      type: "checkout",
+      orderNumber: expect.stringMatching(/^BR/),
+      redirectUrl: mercadoPagoCheckoutUrl("checkout"),
+      statusAccessToken: expect.stringMatching(/^noma_ord_[A-Za-z0-9_-]{43}$/),
+    });
     expect(mocks.db.order.create).toHaveBeenCalledWith({ data: expect.objectContaining({
       market: "BR",
       currency: "BRL",
@@ -80,20 +111,58 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
       total: 1354.56,
       paymentProvider: "MERCADO_PAGO",
       paymentStatus: "PENDING",
+      checkoutChannel: "WEB",
+      orderStatusTokenHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      orderStatusTokenNonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       utmSource: "google",
       gclid: "abc123",
     }) });
+    const persistedOrder = mocks.db.order.create.mock.calls[0]?.[0]?.data;
+    expect(persistedOrder).not.toHaveProperty("statusAccessToken");
+    expect(JSON.stringify(persistedOrder)).not.toContain("noma_ord_");
     expect(createPreference).toHaveBeenCalledWith(expect.objectContaining({
       body: expect.objectContaining({
         items: [expect.objectContaining({ unit_price: 1234.56, currency_id: "BRL", quantity: 1 })],
         shipments: { cost: 120, mode: "not_specified" },
         external_reference: expect.stringMatching(/^NOMA-BR/),
-        notification_url: expect.stringContaining("/api/webhooks/mercado-pago"),
-        back_urls: expect.objectContaining({
-          success: expect.stringContaining("/br/pedido/"),
-          pending: expect.stringContaining("/pendente"),
-          failure: expect.stringContaining("/falha"),
-        }),
+        notification_url: "https://return-gateway.example.test/api/webhooks/mercado-pago",
+        back_urls: {
+          success: expect.stringMatching(/^https:\/\/return-gateway\.example\.test\/br\/pedido\/BR[0-9A-F]{16}\/sucesso$/),
+          pending: expect.stringMatching(/^https:\/\/return-gateway\.example\.test\/br\/pedido\/BR[0-9A-F]{16}\/pendente$/),
+          failure: expect.stringMatching(/^https:\/\/return-gateway\.example\.test\/br\/pedido\/BR[0-9A-F]{16}\/falha$/),
+        },
+        auto_return: "approved",
+        metadata: expect.objectContaining({ checkout_channel: "WEB" }),
+      }),
+    }));
+  });
+
+  it("checkout MOBILE usa somente a ponte HTTPS neutra", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SITE_URL", "https://return-gateway.example.test");
+    const createPreference = vi.fn(async () => ({
+      id: "pref-mobile",
+      init_point: mercadoPagoCheckoutUrl("mobile"),
+      sandbox_init_point: undefined,
+    }));
+
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-mobile-valid-0001" },
+      { channel: "MOBILE", createPreference },
+    );
+
+    expect(result).toMatchObject({ type: "checkout", redirectUrl: mercadoPagoCheckoutUrl("mobile") });
+    expect(mocks.db.order.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ checkoutChannel: "MOBILE" }),
+    });
+    expect(createPreference).toHaveBeenCalledWith(expect.objectContaining({
+      body: expect.objectContaining({
+        back_urls: {
+          success: "https://return-gateway.example.test/mercado-pago/retorno",
+          pending: "https://return-gateway.example.test/mercado-pago/retorno",
+          failure: "https://return-gateway.example.test/mercado-pago/retorno",
+        },
+        auto_return: "approved",
+        metadata: expect.objectContaining({ checkout_channel: "MOBILE" }),
       }),
     }));
   });
@@ -145,7 +214,7 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     }));
     const createPreference = vi.fn(async (_input: MercadoPagoPreferenceInput) => {
       void _input;
-      return { id: "pref-1", init_point: "https://mp.test/checkout", sandbox_init_point: undefined };
+      return { id: "pref-1", init_point: mercadoPagoCheckoutUrl("checkout"), sandbox_init_point: undefined };
     });
     const tamperedInput = {
       productId: "product-1",
@@ -160,7 +229,12 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
       shippingPrice: 1,
     } as unknown as Parameters<typeof createMercadoPagoCheckout>[0];
 
-    await createMercadoPagoCheckout(tamperedInput, { createPreference, now: new Date("2026-09-03T12:00:00.000Z") });
+    await createMercadoPagoCheckout(tamperedInput, {
+      channel: "WEB",
+      createPreference,
+      now: new Date("2026-09-03T12:00:00.000Z"),
+      orderStatusTokenSecret: ORDER_STATUS_SECRET,
+    });
 
     const preferenceInput = createPreference.mock.calls[0]?.[0];
     expect(preferenceInput?.body.items[0]?.unit_price).toBe(1234.56);
@@ -183,6 +257,58 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
 
     expect(result).toMatchObject({ type: "assisted_purchase", reason: "high_value" });
     expect(mocks.db.order.create).not.toHaveBeenCalled();
+  });
+
+  it("mantem R$ 9.999,99 no checkout automatico", async () => {
+    mocks.db.productMarketOffer.findFirst.mockResolvedValue(offerFixture({
+      variants: [{ ...variantFixture(), salePrice: 9_879.99 }],
+    }));
+
+    const result = await baseCheckout({ idempotencyKey: "idem-below-threshold-0001" });
+
+    expect(result).toMatchObject({ type: "checkout" });
+    expect(mocks.db.order.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ subtotal: 9_879.99, shippingAmount: 120, total: 9_999.99 }),
+    });
+  });
+
+  it("ativa compra assistida quando o frete leva o total a R$ 10.000", async () => {
+    mocks.db.productMarketOffer.findFirst.mockResolvedValue(offerFixture({
+      shippingCost: 100,
+      variants: [{ ...variantFixture(), salePrice: 9_900 }],
+    }));
+    mocks.db.shippingQuote.findUnique.mockResolvedValue(shippingQuoteFixture({ price: 100 }));
+
+    const createPreference = vi.fn();
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-shipping-threshold-0001" },
+      { createPreference },
+    );
+
+    expect(result).toMatchObject({ type: "assisted_purchase", reason: "high_value" });
+    expect(createPreference).not.toHaveBeenCalled();
+    expect(mocks.db.order.create).not.toHaveBeenCalled();
+  });
+
+  it("retorna o WhatsApp ativo em uma estrutura validada", async () => {
+    mocks.db.productMarketOffer.findFirst.mockResolvedValue(offerFixture({
+      variants: [{ ...variantFixture(), salePrice: 10_000 }],
+    }));
+
+    const result = await baseCheckout({ idempotencyKey: "idem-assisted-url-0001" });
+
+    expect(result).toMatchObject({
+      type: "assisted_purchase",
+      assistance: {
+        channel: "whatsapp",
+        url: "https://wa.me/5511993595887?text=Ol%C3%A1%2C%20vim%20pelo%20site%20da%20NOMA%20e%20gostaria%20de%20atendimento.",
+      },
+    });
+  });
+
+  it("usa a mesma constante de compra assistida em checkout e politica publica", () => {
+    expect(ASSISTED_PURCHASE_THRESHOLD).toBe(ASSISTED_PURCHASE_MINIMUM_BRL);
+    expect(ASSISTED_PURCHASE_THRESHOLD).toBe(10_000);
   });
 
   it("bloqueia checkout automatico quando frete nao esta cadastrado", async () => {
@@ -247,23 +373,210 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
   });
 
   it("double click com mesma chave reaproveita pedido e URL existente", async () => {
-    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ mercadoPagoCheckoutUrl: "https://mp.test/existing" }));
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("existing") }));
 
     const result = await baseCheckout({ idempotencyKey: "idem-double-0001" });
 
-    expect(result).toEqual({ type: "checkout", orderNumber: "BRORDER0001", redirectUrl: "https://mp.test/existing" });
+    expect(result).toEqual({
+      type: "checkout",
+      orderNumber: "BRORDER0001",
+      redirectUrl: mercadoPagoCheckoutUrl("existing"),
+      statusAccessToken: ORDER_STATUS_TOKEN,
+    });
     expect(mocks.db.order.create).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["APPROVED", "PAID"],
+    ["CANCELLED", "CANCELLED"],
+    ["REFUNDED", "REFUNDED"],
+  ])("nao reabre checkout %s/%s com a mesma chave", async (paymentStatus, status) => {
+    const createPreference = vi.fn();
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      paymentStatus,
+      status,
+      mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("existing"),
+    }));
+
+    const result = await baseCheckout(
+      { idempotencyKey: `idem-closed-${paymentStatus}` },
+      { createPreference },
+    );
+
+    expect(result).toMatchObject({ type: "error", code: "checkout_closed", status: 409 });
+    expect(createPreference).not.toHaveBeenCalled();
+  });
+
+  it("trata endereco diferente como conflito de idempotencia", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("existing"),
+      shippingAddress: shippingAddressFixture({ postalCode: "01310100", number: "999" }),
+    }));
+
+    const result = await baseCheckout({ idempotencyKey: "idem-address-conflict-0001" });
+
+    expect(result).toMatchObject({ type: "error", code: "idempotency_conflict", status: 409 });
+  });
+
+  it("nao reaproveita a mesma chave de idempotencia entre WEB e MOBILE", async () => {
+    const createPreference = vi.fn();
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      checkoutChannel: "WEB",
+      mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("web-existing"),
+    }));
+
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-cross-channel-0001" },
+      { channel: "MOBILE", createPreference },
+    );
+
+    expect(result).toMatchObject({
+      type: "error",
+      code: "idempotency_channel_conflict",
+      status: 409,
+    });
+    expect(createPreference).not.toHaveBeenCalled();
+    expect(mocks.db.order.create).not.toHaveBeenCalled();
+  });
+
+  it("recupera corrida de criacao pela chave de idempotencia", async () => {
+    const racedOrder = orderFixture({ mercadoPagoPreferenceId: null, mercadoPagoCheckoutUrl: null });
+    const createPreference = vi.fn(async () => ({
+      id: "pref-race",
+      init_point: mercadoPagoCheckoutUrl("race"),
+      sandbox_init_point: undefined,
+    }));
+    mocks.db.order.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(racedOrder);
+    mocks.db.order.create.mockRejectedValueOnce({ code: "P2002" });
+
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-race-0001" },
+      { createPreference },
+    );
+
+    expect(result).toEqual({
+      type: "checkout",
+      orderNumber: "BRORDER0001",
+      redirectUrl: mercadoPagoCheckoutUrl("race"),
+      statusAccessToken: ORDER_STATUS_TOKEN,
+    });
+    expect(createPreference).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserva o token depois de falha parcial e retry com a mesma chave", async () => {
+    let createdOrder: Record<string, unknown> | null = null;
+    mocks.db.order.create.mockImplementationOnce(async ({ data }) => {
+      createdOrder = { id: "order-partial", ...data };
+      return createdOrder;
+    });
+    const failedPreference = vi.fn().mockRejectedValueOnce(new Error("temporary_failure"));
+
+    await expect(baseCheckout(
+      { idempotencyKey: "idem-partial-failure-0001" },
+      { createPreference: failedPreference },
+    )).rejects.toThrow("temporary_failure");
+
+    expect(createdOrder).not.toBeNull();
+    const partialOrder = createdOrder as unknown as {
+      orderStatusTokenNonce: string;
+      orderStatusTokenHash: string;
+    };
+    const expectedToken = `noma_ord_${createHmac("sha256", ORDER_STATUS_SECRET)
+      .update(`noma-order-status-v1:${partialOrder.orderStatusTokenNonce}`)
+      .digest("base64url")}`;
+    expect(partialOrder.orderStatusTokenHash).toBe(
+      createHash("sha256").update(expectedToken).digest("hex"),
+    );
+    mocks.db.order.findUnique.mockResolvedValueOnce(createdOrder);
+    mocks.db.shippingQuote.findUnique.mockResolvedValue(shippingQuoteFixture({
+      expiresAt: new Date("2026-09-03T11:59:59.000Z"),
+    }));
+    const retry = await baseCheckout(
+      { idempotencyKey: "idem-partial-failure-0001" },
+      { createPreference: async () => ({
+        id: "pref-retry",
+        init_point: mercadoPagoCheckoutUrl("retry"),
+        sandbox_init_point: undefined,
+      }) },
+    );
+
+    expect(retry).toMatchObject({
+      type: "checkout",
+      orderNumber: expect.stringMatching(/^BR/),
+      redirectUrl: mercadoPagoCheckoutUrl("retry"),
+      statusAccessToken: expectedToken,
+    });
+    expect(mocks.db.shippingQuote.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserva checkout legado sem inventar token de acompanhamento", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("legacy"),
+      orderStatusTokenHash: null,
+      orderStatusTokenNonce: null,
+    }));
+
+    const result = await baseCheckout({ idempotencyKey: "idem-legacy-order-0001" });
+
+    expect(result).toEqual({
+      type: "checkout",
+      orderNumber: "BRORDER0001",
+      redirectUrl: mercadoPagoCheckoutUrl("legacy"),
+    });
+  });
+
+  it("não cria pedido sem segredo seguro para a credencial", async () => {
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-missing-token-secret-0001" },
+      { orderStatusTokenSecret: "" },
+    );
+
+    expect(result).toMatchObject({ type: "error", code: "checkout_unavailable", status: 503 });
+    expect(mocks.db.order.create).not.toHaveBeenCalled();
+  });
+
+  it("não emite novo token quando o segredo não corresponde ao hash persistido", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      mercadoPagoCheckoutUrl: mercadoPagoCheckoutUrl("existing"),
+    }));
+
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-wrong-token-secret-0001" },
+      { orderStatusTokenSecret: "a-different-order-status-secret-with-32-bytes" },
+    );
+
+    expect(result).toMatchObject({ type: "error", code: "checkout_unavailable", status: 503 });
+  });
+
+  it("rejeita URL de checkout nao pertencente ao Mercado Pago", async () => {
+    const result = await baseCheckout(
+      { idempotencyKey: "idem-url-invalid-0001" },
+      { createPreference: async () => ({ id: "pref-invalid", init_point: "https://evil.example/checkout", sandbox_init_point: undefined }) },
+    );
+
+    expect(result).toMatchObject({ type: "error", code: "invalid_checkout_url", status: 502 });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("nao devolve URL persistida fora da allowlist", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ mercadoPagoCheckoutUrl: "javascript:alert(1)" }));
+
+    const result = await baseCheckout({ idempotencyKey: "idem-url-stored-invalid-0001" });
+
+    expect(result).toMatchObject({ type: "error", code: "invalid_checkout_url", status: 502 });
+  });
+
   it("webhook duplicado nao duplica evento de compra confirmada", async () => {
-    mocks.db.order.findUnique.mockResolvedValueOnce(orderFixture({ paymentStatus: "PENDING" })).mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED" }));
+    mocks.db.order.findUnique
+      .mockResolvedValueOnce(orderFixture({ paymentStatus: "PENDING" }))
+      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123", mercadoPagoPaymentUpdatedAt: new Date("2026-09-03T12:00:00Z"), mercadoPagoPaymentStatus: "approved" }));
     mocks.db.order.update.mockImplementation(async ({ data }) => ({ ...orderFixture(), ...data }));
     const getPayment = vi.fn(async () => paymentFixture());
 
     await applyMercadoPagoPaymentUpdate("123", { getPayment });
     await applyMercadoPagoPaymentUpdate("123", { getPayment });
 
-    expect(mocks.db.order.update).toHaveBeenCalledTimes(2);
+    expect(mocks.db.order.updateMany).toHaveBeenCalledTimes(1);
     expect(mocks.db.nomaPurchaseIntentEvent.create).toHaveBeenCalledTimes(1);
   });
 
@@ -286,6 +599,37 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     })).toMatchObject({ verified: false, reason: "signature_mismatch" });
   });
 
+  it("valida timestamp em segundos e milissegundos sem impor TTL local", () => {
+    const secret = "webhook-secret-123";
+    const secondsTimestamp = "1704908010";
+    const secondsManifest = `id:123;request-id:req-1;ts:${secondsTimestamp};`;
+    const secondsSignature = createHmac("sha256", secret).update(secondsManifest).digest("hex");
+    expect(verifyMercadoPagoWebhookSignature({
+      xSignature: `ts=${secondsTimestamp},v1=${secondsSignature}`,
+      xRequestId: "req-1",
+      dataId: "123",
+      secret,
+    })).toEqual({ verified: true, reason: undefined });
+
+    const millisecondsTimestamp = "1704908010000";
+    const currentManifest = `id:123;request-id:req-1;ts:${millisecondsTimestamp};`;
+    const currentSignature = createHmac("sha256", secret).update(currentManifest).digest("hex");
+    expect(verifyMercadoPagoWebhookSignature({
+      xSignature: `ts=${millisecondsTimestamp},v1=${currentSignature}`,
+      xRequestId: "req-1",
+      dataId: "123",
+      secret,
+    })).toEqual({ verified: true, reason: undefined });
+  });
+
+  it("aceita somente checkout HTTPS em dominio controlado pelo Mercado Pago", () => {
+    expect(isMercadoPagoCheckoutUrl("https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=1")).toBe(true);
+    expect(isMercadoPagoCheckoutUrl("https://sandbox.mercadopago.com/checkout/pay?pref_id=1")).toBe(true);
+    expect(isMercadoPagoCheckoutUrl("http://www.mercadopago.com.br/checkout")).toBe(false);
+    expect(isMercadoPagoCheckoutUrl("https://mercadopago.com.br.evil.example/checkout")).toBe(false);
+    expect(isMercadoPagoCheckoutUrl("javascript:alert(1)")).toBe(false);
+  });
+
   it("webhook com amount diferente nao aprova Order", async () => {
     mocks.db.order.findUnique.mockResolvedValue(orderFixture());
 
@@ -295,6 +639,184 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     expect(mocks.db.order.update).not.toHaveBeenCalled();
   });
 
+  it("aceita produto de R$ 20 mais frete de R$ 169 sem comparar o produto com o total", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 20,
+      shippingAmount: 169,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 20,
+        shipping_amount: 169,
+        transaction_details: { total_paid_amount: 189, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED", orderStatus: "PAID" });
+  });
+
+  it("aceita produto de R$ 189 sem frete quando o campo de frete vem zero", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 189,
+      shippingAmount: 0,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 189,
+        shipping_amount: 0,
+        transaction_details: { total_paid_amount: 189, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED", orderStatus: "PAID" });
+  });
+
+  it("rejeita frete duplicado mesmo quando total_paid_amount fecha com o valor inflado", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 20,
+      shippingAmount: 169,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 20,
+        shipping_amount: 338,
+        transaction_details: { total_paid_amount: 358, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "shipping_amount_mismatch" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("aceita a composição quando total_paid_amount está ausente, sem usá-lo como autoridade", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 20,
+      shippingAmount: 169,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 20,
+        shipping_amount: 169,
+        transaction_details: { overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED" });
+  });
+
+  it("não usa juros do parcelamento para substituir a composição do pedido", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 20,
+      shippingAmount: 169,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 20,
+        shipping_amount: 169,
+        transaction_details: {
+          total_paid_amount: 198,
+          installment_amount: 99,
+          overpaid_amount: 0,
+        },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED" });
+  });
+
+  it("rejeita pagamento insuficiente mesmo quando total_paid_amount não está disponível", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 20,
+      shippingAmount: 169,
+      total: 189,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 19,
+        shipping_amount: 169,
+        transaction_details: { overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "amount_mismatch" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("aprova R$ 4.800,00 de subtotal mais R$ 149,90 de frete conferindo os tres valores", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      subtotal: 4800,
+      shippingAmount: 149.9,
+      total: 4949.9,
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        transaction_amount: 4800,
+        shipping_amount: 149.9,
+        transaction_details: { total_paid_amount: 4949.9, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED", orderStatus: "PAID" });
+  });
+
+  it("nao aprova pagamento com frete divergente", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture());
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ shipping_amount: 119 }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "shipping_amount_mismatch" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("aceita frete zero quando subtotal e total pago tambem fecham", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ shippingAmount: 0, total: 1234.56 }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        shipping_amount: 0,
+        transaction_details: { total_paid_amount: 1234.56, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED" });
+  });
+
+  it("falha fechado quando os campos monetarios essenciais estao ausentes", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture());
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ shipping_amount: null }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "missing_payment_amounts" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("interrompe desconto cuja composicao monetaria nao esta comprovada", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture());
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ coupon_amount: 10, transaction_details: null }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "unsupported_payment_discount" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
   it("webhook com currency diferente nao aprova Order", async () => {
     mocks.db.order.findUnique.mockResolvedValue(orderFixture());
 
@@ -302,6 +824,38 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
 
     expect(result).toEqual({ updated: false, reason: "currency_mismatch" });
     expect(mocks.db.order.update).not.toHaveBeenCalled();
+  });
+
+  it("webhook de vendedor divergente nao aprova Order", async () => {
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      expectedCollectorId: "654321",
+      getPayment: async () => paymentFixture({ collector_id: 999999 }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "seller_mismatch" });
+    expect(mocks.db.order.findUnique).not.toHaveBeenCalled();
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejeita preference_id divergente quando o Payment o informa", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ mercadoPagoPreferenceId: "pref-expected" }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ preference_id: "pref-other" }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "preference_mismatch" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("falha fechado quando a API omite o sinal de ambiente do pagamento", async () => {
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ live_mode: null }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "payment_environment_unknown" });
+    expect(mocks.db.order.findUnique).not.toHaveBeenCalled();
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
   });
 
   it("webhook com external_reference invalida nao aprova Order", async () => {
@@ -337,6 +891,9 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
       externalReference: "NOMA-BRORDER0001",
       paymentStatus: "PENDING",
       mercadoPagoPaymentId: null,
+    mercadoPagoPaymentUpdatedAt: null,
+    mercadoPagoPaymentStatus: null,
+    mercadoPagoPaymentStatusDetail: null,
     });
 
     const result = await reconcileMercadoPagoReturn("BRORDER0001", "123", {
@@ -347,13 +904,55 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     expect(mocks.db.order.update).not.toHaveBeenCalled();
   });
 
+  it("inspecao operacional valida o pagamento exato sem escrita persistente", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      publicOrderNumber: "BR8AD83642A94F65C9",
+      externalReference: "NOMA-BR8AD83642A94F65C9",
+      subtotal: 4800,
+      shippingAmount: 149.9,
+      total: 4949.9,
+    }));
+
+    const result = await inspectMercadoPagoPaymentReconciliation("BR8AD83642A94F65C9", "184075794385", {
+      expectedCollectorId: "654321",
+      getPayment: async () => paymentFixture({
+        id: 184075794385,
+        external_reference: "NOMA-BR8AD83642A94F65C9",
+        transaction_amount: 4800,
+        shipping_amount: 149.9,
+        transaction_details: { total_paid_amount: 4949.9, overpaid_amount: 0 },
+      }),
+    });
+
+    expect(result).toMatchObject({
+      ready: true,
+      orderNumber: "BR8AD83642A94F65C9",
+      paymentId: "184075794385",
+      nextPaymentStatus: "APPROVED",
+      nextOrderStatus: "PAID",
+    });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
+  });
+
   it("success URL falsa nao marca pedido como pago", async () => {
     mocks.db.order.findUnique.mockResolvedValue(orderFixture({ paymentStatus: "PENDING", status: "PENDING_PAYMENT" }));
 
-    const order = await getPublicOrder("BRORDER0001");
+    const order = await getPublicOrder("BRORDER0001", ORDER_STATUS_TOKEN);
 
     expect(order?.paymentStatus).toBe("PENDING");
     expect(mocks.db.order.update).not.toHaveBeenCalled();
+  });
+
+  it("não expõe o pedido web novo sem a credencial emitida no checkout", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture());
+
+    await expect(getPublicOrder("BRORDER0001")).resolves.toBeNull();
+    await expect(getPublicOrder("BRORDER0001", "noma_ord_invalid")).resolves.toBeNull();
+    await expect(getPublicOrder("BRORDER0001", ORDER_STATUS_TOKEN)).resolves.toMatchObject({
+      publicOrderNumber: "BRORDER0001",
+      paymentStatus: "PENDING",
+    });
   });
 
   it("pagamento aprovado corretamente atualiza Order", async () => {
@@ -363,7 +962,7 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     const result = await applyMercadoPagoPaymentUpdate("123", { getPayment: async () => paymentFixture() });
 
     expect(result).toMatchObject({ updated: true, paymentStatus: "APPROVED", orderStatus: "PAID" });
-    expect(mocks.db.order.update).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mocks.db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ mercadoPagoPaymentId: "123", paymentStatus: "APPROVED", status: "PAID", paidAt: expect.any(Date) }),
     }));
   });
@@ -377,9 +976,107 @@ describe("Mercado Pago Checkout Pro NOMA", () => {
     });
 
     expect(result).toMatchObject({ updated: true, paymentStatus: "PENDING", orderStatus: "PENDING_PAYMENT" });
-    expect(mocks.db.order.update).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mocks.db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ mercadoPagoPaymentId: "123", paymentStatus: "PENDING", status: "PENDING_PAYMENT", paidAt: null }),
     }));
+  });
+
+  it("pagamento rejected persiste rejeicao sem marcar pedido como pago", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ paymentStatus: "PENDING" }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({ status: "rejected", date_approved: "" }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "REJECTED", orderStatus: "CANCELLED" });
+    expect(mocks.db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ paymentStatus: "REJECTED", status: "CANCELLED", paidAt: null }),
+    }));
+  });
+
+  it.each(["pending", "in_process", "rejected", "cancelled"])(
+    "nao regride pedido aprovado com webhook %s fora de ordem",
+    async (status) => {
+      mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+        paymentStatus: "APPROVED",
+        status: "PAID",
+        mercadoPagoPaymentId: "123",
+        paidAt: new Date("2026-09-03T12:00:00.000Z"),
+      }));
+
+      const result = await applyMercadoPagoPaymentUpdate("123", {
+        getPayment: async () => paymentFixture({ status, date_approved: "" }),
+      });
+
+      expect(result).toEqual({ updated: false, reason: "out_of_order_payment_update" });
+      expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it("permite reembolso apenas para o pagamento aprovado vinculado", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      paymentStatus: "APPROVED",
+      status: "PAID",
+      mercadoPagoPaymentId: "123",
+      paidAt: new Date("2026-09-03T12:00:00.000Z"),
+    }));
+
+    const refunded = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        status: "refunded",
+        date_approved: "",
+        transaction_amount_refunded: 1234.56,
+      }),
+      now: new Date("2026-09-04T12:00:00.000Z"),
+    });
+
+    expect(refunded).toMatchObject({ updated: true, paymentStatus: "REFUNDED", orderStatus: "REFUNDED" });
+    expect(mocks.db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ mercadoPagoPaymentId: "123", paymentStatus: "REFUNDED", status: "REFUNDED" }),
+    }));
+  });
+
+  it("nao trata reembolso parcial ainda aprovado como pagamento integral", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({ paymentStatus: "PENDING" }));
+
+    const result = await applyMercadoPagoPaymentUpdate("123", {
+      getPayment: async () => paymentFixture({
+        status: "approved",
+        status_detail: "partially_refunded",
+        transaction_amount_refunded: 100,
+      }),
+    });
+
+    expect(result).toMatchObject({ updated: true, paymentStatus: "REFUNDED", orderStatus: "REFUNDED" });
+    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
+  });
+
+  it("ignora reembolso de outro payment_id depois de uma aprovacao", async () => {
+    mocks.db.order.findUnique.mockResolvedValue(orderFixture({
+      paymentStatus: "APPROVED",
+      status: "PAID",
+      mercadoPagoPaymentId: "123",
+    }));
+
+    const result = await applyMercadoPagoPaymentUpdate("456", {
+      getPayment: async () => paymentFixture({ id: 456, status: "refunded" }),
+    });
+
+    expect(result).toEqual({ updated: false, reason: "out_of_order_payment_update" });
+    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("repete leitura quando uma transicao concorrente vence a escrita condicional", async () => {
+    mocks.db.order.findUnique
+      .mockResolvedValueOnce(orderFixture({ paymentStatus: "PENDING" }))
+      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123", mercadoPagoPaymentUpdatedAt: new Date("2026-09-03T12:00:00Z"), mercadoPagoPaymentStatus: "approved" }));
+    mocks.db.order.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    const result = await applyMercadoPagoPaymentUpdate("123", { getPayment: async () => paymentFixture() });
+
+    expect(result).toEqual({ updated: false, reason: "duplicate_payment_update" });
+    expect(mocks.db.order.updateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
   });
 });
 
@@ -391,7 +1088,7 @@ async function expectCheckoutError(code: string, overrides: Partial<Parameters<t
 
 function baseCheckout(
   overrides: Partial<Parameters<typeof createMercadoPagoCheckout>[0]> = {},
-  context: Parameters<typeof createMercadoPagoCheckout>[1] = {},
+  context: Partial<Parameters<typeof createMercadoPagoCheckout>[1]> = {},
 ) {
   return createMercadoPagoCheckout({
     productId: "product-1",
@@ -403,7 +1100,13 @@ function baseCheckout(
     shippingAddress: shippingAddressFixture(),
     idempotencyKey: "idem-base-0001",
     ...overrides,
-  }, { now: new Date("2026-09-03T12:00:00.000Z"), createPreference: async () => ({ id: "pref-1", init_point: "https://mp.test/checkout", sandbox_init_point: undefined }), ...context });
+  }, {
+    channel: "WEB",
+    now: new Date("2026-09-03T12:00:00.000Z"),
+    createPreference: async () => ({ id: "pref-1", init_point: mercadoPagoCheckoutUrl("checkout"), sandbox_init_point: undefined }),
+    orderStatusTokenSecret: ORDER_STATUS_SECRET,
+    ...context,
+  });
 }
 
 function offerFixture(overrides: Record<string, unknown> & { product?: Record<string, unknown>; supplier?: Record<string, unknown>; shippingCost?: number | null; variants?: Array<Record<string, unknown>> } = {}) {
@@ -598,12 +1301,18 @@ function baseOrder() {
     buyerEmail: null,
     buyerName: null,
     buyerPhone: null,
-    shippingAddress: null,
+    shippingAddress: shippingAddressFixture({ postalCode: "01310100" }),
     mercadoPagoPreferenceId: "pref-1",
     mercadoPagoPaymentId: null,
+    mercadoPagoPaymentUpdatedAt: null,
+    mercadoPagoPaymentStatus: null,
+    mercadoPagoPaymentStatusDetail: null,
     mercadoPagoCheckoutUrl: null,
     externalReference: "NOMA-BRORDER0001",
     checkoutIdempotencyKey: "idem-base-0001",
+    checkoutChannel: "WEB",
+    orderStatusTokenHash: ORDER_STATUS_TOKEN_HASH,
+    orderStatusTokenNonce: ORDER_STATUS_NONCE,
     sessionHash: null,
     utmSource: null,
     utmMedium: null,
@@ -660,21 +1369,29 @@ function shippingAddressFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function paymentFixture(overrides: Partial<{
-  id: number;
-  status: string;
-  transaction_amount: number;
-  currency_id: string;
-  external_reference: string;
-  date_approved: string;
-}> = {}) {
+function mercadoPagoCheckoutUrl(label: string) {
+  return `https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=${label}`;
+}
+
+function paymentFixture(overrides: Partial<MercadoPagoPayment> = {}): MercadoPagoPayment {
   return {
     id: 123,
     status: "approved",
-    transaction_amount: 1354.56,
+    status_detail: "accredited",
+    live_mode: true,
+    collector_id: 654321,
+    transaction_amount: 1234.56,
+    shipping_amount: 120,
+    transaction_amount_refunded: 0,
+    coupon_amount: 0,
+    transaction_details: {
+      total_paid_amount: 1354.56,
+      overpaid_amount: 0,
+    },
     currency_id: "BRL",
     external_reference: "NOMA-BRORDER0001",
     date_approved: "2026-09-03T12:00:00.000Z",
+    date_last_updated: "2026-09-03T12:00:00.000Z",
     ...overrides,
   };
 }

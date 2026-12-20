@@ -7,6 +7,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/orders", () => ({ getPublicOrder: mocks.getPublicOrder }));
 
 import { GET } from "@/app/api/orders/[order]/google-ads-conversion/route";
+import { orderStatusCookieName } from "@/lib/order-status";
+
+const STATUS_TOKEN = `noma_ord_${"A".repeat(43)}`;
 
 describe("GET /api/orders/[order]/google-ads-conversion", () => {
   beforeEach(() => {
@@ -17,12 +20,13 @@ describe("GET /api/orders/[order]/google-ads-conversion", () => {
     mocks.getPublicOrder.mockResolvedValue(approvedOrder());
 
     const response = await GET(
-      new Request("https://noma.test/api/orders/BRORDER0001/google-ads-conversion"),
+      authenticatedRequest(),
       { params: Promise.resolve({ order: "BRORDER0001" }) },
     );
 
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(mocks.getPublicOrder).toHaveBeenCalledWith("BRORDER0001", STATUS_TOKEN);
     await expect(response.json()).resolves.toEqual({
       status: "approved",
       conversion: {
@@ -41,13 +45,20 @@ describe("GET /api/orders/[order]/google-ads-conversion", () => {
     }));
 
     const response = await GET(
-      new Request("https://noma.test/api/orders/BRORDER0001/google-ads-conversion"),
+      authenticatedRequest(),
       { params: Promise.resolve({ order: "BRORDER0001" }) },
     );
 
     await expect(response.json()).resolves.toEqual({ status: "pending" });
   });
 });
+
+function authenticatedRequest() {
+  const cookieName = orderStatusCookieName("BRORDER0001");
+  return new Request("https://noma.test/api/orders/BRORDER0001/google-ads-conversion", {
+    headers: { cookie: `${cookieName}=${STATUS_TOKEN}` },
+  });
+}
 
 function approvedOrder(overrides: Record<string, unknown> = {}) {
   return {

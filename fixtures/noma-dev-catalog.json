@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "environmentMarker": "noma-isolated-development-v1",
+  "market": "BR",
+  "currency": "BRL",
+  "backend": {
+    "baseUrl": "http://127.0.0.1:3001",
+    "catalogPath": "/api/catalog/products?market=BR&selection=all&page=1&pageSize=24",
+    "shippingQuotePath": "/api/shipping/quote",
+    "checkoutPath": "/api/checkout/mercado-pago"
+  },
+  "suppliers": [
+    {
+      "id": "dev_supplier_table_v1",
+      "name": "Fornecedor Sintetico TABLE",
+      "slug": "dev-supplier-table-v1",
+      "adapterKey": "dev-table-v1",
+      "shippingStrategy": "TABLE"
+    },
+    {
+      "id": "dev_supplier_fixed_v1",
+      "name": "Fornecedor Sintetico FIXED",
+      "slug": "dev-supplier-fixed-v1",
+      "adapterKey": "dev-fixed-v1",
+      "shippingStrategy": "FIXED"
+    }
+  ],
+  "products": [
+    {
+      "productId": "dev_product_table_v1",
+      "offerId": "dev_offer_table_v1",
+      "variantId": "dev_variant_table_v1",
+      "supplierId": "dev_supplier_table_v1",
+      "supplierProductId": "synthetic-table-001",
+      "sku": "DEV-TABLE-001",
+      "slug": "dev-poltrona-frete-table",
+      "title": "Poltrona Sintetica TABLE",
+      "shippingStrategy": "TABLE",
+      "sellingPrice": 3200,
+      "shippingCost": null,
+      "estimatedDeliveryMinDays": null,
+      "estimatedDeliveryMaxDays": null
+    },
+    {
+      "productId": "dev_product_fixed_v1",
+      "offerId": "dev_offer_fixed_v1",
+      "variantId": "dev_variant_fixed_v1",
+      "supplierId": "dev_supplier_fixed_v1",
+      "supplierProductId": "synthetic-fixed-001",
+      "sku": "DEV-FIXED-001",
+      "slug": "dev-mesa-frete-fixed",
+      "title": "Mesa Sintetica FIXED",
+      "shippingStrategy": "FIXED",
+      "sellingPrice": 4800,
+      "shippingCost": 149.9,
+      "estimatedDeliveryMinDays": 7,
+      "estimatedDeliveryMaxDays": 12
+    }
+  ]
+}

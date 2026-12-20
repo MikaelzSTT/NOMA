@@ -73,6 +73,7 @@ export async function MarketProductPage({ params, market }: ProductProps & { mar
           productSlug={product.slug}
           categorySlug={product.category.slug as ProductCategorySlug}
           images={product.images}
+          roomPreviewImage={product.roomPreviewImage}
           name={product.title}
           brandLabel={product.brand?.name ?? product.category.name}
           shortDescription={product.shortDescription}
@@ -214,7 +215,7 @@ export async function MarketCategoryPage({ params, searchParams, market }: Categ
 }
 
 export function MarketCollectionsPage({ market }: { market: Market }) {
-  redirect(`${market === "US" ? "/us" : "/br"}#colecoes`);
+  redirect(searchPath(market));
   return null;
 }
 

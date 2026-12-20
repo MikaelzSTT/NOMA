@@ -2,6 +2,7 @@ import type { AdminOfferVariant } from "@/components/admin/offer-variant-fields"
 import type { ProductUrlImportPreview } from "@/lib/product-import/types";
 
 export function previewToOfferVariants(product: ProductUrlImportPreview, fallbackCurrency: string): AdminOfferVariant[] {
+  const isMercadoLivre = product.extraction.adapter === "mercado-livre";
   const hasSourceVariants = product.variants.length > 0;
   const source = hasSourceVariants ? product.variants : [{
     label: "Padrão",
@@ -16,7 +17,7 @@ export function previewToOfferVariants(product: ProductUrlImportPreview, fallbac
 
   return source.map((variant, index) => {
     const sourcePrice = variant.sourcePrice ?? (hasSourceVariants ? 0 : product.sourcePrice ?? 0);
-    const availability = variant.availability === "UNKNOWN" ? "AVAILABLE" : variant.availability;
+    const availability = variant.availability === "UNKNOWN" && !isMercadoLivre ? "AVAILABLE" : variant.availability;
     return {
       label: variant.label,
       sku: variant.sku ?? product.sku ?? "",
@@ -28,13 +29,13 @@ export function previewToOfferVariants(product: ProductUrlImportPreview, fallbac
       sourcePriceReference: variant.sourcePrice ?? (hasSourceVariants ? undefined : product.sourcePrice),
       sourceCompareAtReference: variant.sourcePrice == null && hasSourceVariants ? undefined : variant.compareAtPrice ?? product.compareAtPrice,
       sourceCurrency: variant.currency ?? product.currency ?? fallbackCurrency,
-      stock: variant.stock ?? (availability === "OUT_OF_STOCK" ? 0 : 1),
-      active: true,
+      stock: variant.stock ?? (isMercadoLivre || availability === "OUT_OF_STOCK" ? 0 : 1),
+      active: !isMercadoLivre || variant.stock != null,
       availability,
       sourceUrl: variant.sourceUrl ?? product.canonicalUrl ?? product.sourceUrl,
       imageUrl: variant.imageUrl ?? (hasSourceVariants ? undefined : product.images[0]?.url),
-      sourcePriceMissing: hasSourceVariants && variant.sourcePrice == null,
-      salePricePending: sourcePrice > 0,
+      sourcePriceMissing: (hasSourceVariants || isMercadoLivre) && variant.sourcePrice == null,
+      salePricePending: isMercadoLivre || sourcePrice > 0,
       isDefault: index === 0,
     };
   });

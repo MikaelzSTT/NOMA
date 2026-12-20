@@ -19,6 +19,7 @@ export interface ManualProductInput {
   brand?: string;
   category: ProductCategorySlug;
   images: string[];
+  roomPreviewImage?: string | null;
   costPrice: number;
   sellingPrice: number;
   compareAtPrice?: number;
@@ -120,6 +121,7 @@ export async function createManualProduct(input: ManualProductInput) {
         slug: productSlug,
         title: input.title,
         description: input.description ?? null,
+        roomPreviewImage: input.roomPreviewImage ?? null,
         costPrice: defaultVariant.costPrice,
         sellingPrice: defaultVariant.salePrice,
         compareAtPrice: defaultVariant.compareAtPrice ?? null,

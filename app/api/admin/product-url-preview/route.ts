@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { requireApiAdmin } from "@/lib/api-auth";
+import { MercadoLivreImportError } from "@/lib/product-import/mercado-livre";
 import { previewProductFromUrl, safeProductUrlImportError } from "@/lib/product-import/url-importer";
 
 const bodySchema = z.object({
@@ -14,6 +15,9 @@ export async function POST(request: Request) {
     return Response.json(await previewProductFromUrl(url));
   } catch (error) {
     console.warn("[Product URL preview] request failed", safeProductUrlImportError(error));
+    if (error instanceof MercadoLivreImportError) {
+      return Response.json({ error: error.message, code: error.code }, { status: 400 });
+    }
     return Response.json({ error: "Não foi possível extrair dados públicos desta URL." }, { status: 400 });
   }
 }

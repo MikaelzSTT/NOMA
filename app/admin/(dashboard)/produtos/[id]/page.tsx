@@ -6,6 +6,7 @@ import { updateInternalProductAction } from "@/app/admin/actions";
 import { OfferVariantFields } from "@/components/admin/offer-variant-fields";
 import { ProductColorMaterialFields } from "@/components/admin/product-color-material-fields";
 import { ProductImageManager } from "@/components/admin/product-image-manager";
+import { RoomPreviewImageField } from "@/components/admin/room-preview-image-field";
 import { SupplierSyncButton } from "@/components/admin/supplier-sync-button";
 import { toAdminOfferVariants } from "@/lib/admin/offer-variant-mapper";
 import { requireAdmin } from "@/lib/auth";
@@ -44,6 +45,7 @@ const productEditSelect = {
   category: { select: { name: true, slug: true } },
   brand: { select: { name: true } },
   images: { select: { url: true }, orderBy: { position: "asc" as const } },
+  roomPreviewImage: true,
   colorMaterialOptions: {
     select: { name: true, colorHex: true, textureImageUrl: true },
     orderBy: [{ sortOrder: "asc" as const }, { createdAt: "asc" as const }],
@@ -159,6 +161,7 @@ export default async function AdminProductEditPage({ params, searchParams }: Pro
           <label className="admin-field">Descrição curta<textarea name="shortDescription" rows={2} defaultValue={editShortDescription} maxLength={800} /></label>
           <label className="admin-field">Descrição completa<textarea name="description" rows={6} defaultValue={editDescription} maxLength={30000} /></label>
           <ProductImageManager initialImages={offerImages} />
+          <RoomPreviewImageField initialImage={product.roomPreviewImage} />
         </section>
 
         <ProductColorMaterialFields

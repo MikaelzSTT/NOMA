@@ -15,6 +15,7 @@ import { syncProducts } from "@/services/sync-products";
 import { calculateNomaBrSalePrice } from "@/services/pricing";
 import { calculateDiscount, slugify } from "@/lib/utils";
 import { productImageStorageFields } from "@/lib/product-image-storage";
+import { isRoomPreviewImageUrl } from "@/lib/product-image-upload";
 import { encryptSupplierCredentials } from "@/lib/supplier-secrets";
 import { ManualProductError, createManualProduct } from "@/lib/admin/manual-products";
 import { safeProductSupplierSyncLog, safeProductSupplierSyncMessage, syncExistingProductFromSupplier } from "@/lib/admin/product-supplier-sync";
@@ -85,6 +86,10 @@ const imageUrl = z.string().trim().min(1).refine((value) => {
   }
 }, "Use HTTPS ou caminho local iniciado por /.");
 
+const roomPreviewImageSchema = z.string().trim().max(2048)
+  .refine((value) => !value || isRoomPreviewImageUrl(value), "Use um caminho local ou uma URL do storage público da NOMA.")
+  .transform((value) => value || null).optional();
+
 const optionalMoney = z.preprocess((value) => value === "" ? undefined : value, z.coerce.number().nonnegative().optional());
 const requiredMoney = z.preprocess((value) => value === "" ? undefined : value, z.coerce.number().nonnegative());
 const optionalDeliveryDays = z.preprocess((value) => value === "" ? undefined : value, z.coerce.number().int().nonnegative().optional());
@@ -145,6 +150,7 @@ const createManualProductSchema = z.object({
   brand: z.string().trim().max(120).optional(),
   category: z.enum(PRODUCT_CATEGORY_SLUGS),
   images: z.array(imageUrl).min(1).max(30),
+  roomPreviewImage: roomPreviewImageSchema,
   costPrice: requiredMoney,
   sellingPrice: requiredMoney,
   compareAtPrice: optionalMoney,
@@ -217,6 +223,7 @@ const editProductSchema = z.object({
   pricingRuleValue: optionalMoney,
   manualPriceOverride: z.boolean().default(false),
   images: z.array(imageUrl).max(30),
+  roomPreviewImage: roomPreviewImageSchema,
   hasColorMaterialOptions: z.boolean().default(false),
   colorMaterialOptions: colorMaterialOptionsSchema,
   variants: variantsSchema,
@@ -259,6 +266,7 @@ export async function updateInternalProductAction(formData: FormData) {
     category: categorySlug,
     brand: brandName,
     images,
+    roomPreviewImage,
     hasColorMaterialOptions,
     colorMaterialOptions,
     variants: offerVariants,
@@ -302,6 +310,7 @@ export async function updateInternalProductAction(formData: FormData) {
       where: { id },
       data: {
         ...(market === "BR" ? input : { updatedAt: new Date() }),
+        ...(roomPreviewImage !== undefined ? { roomPreviewImage } : {}),
         shortDescription: input.shortDescription ?? null,
         description: input.description ?? null,
         subcategory: input.subcategory ?? null,

@@ -45,3 +45,10 @@ next-env.d.ts
 
 # local jobs
 .sync-lock
+
+# isolated local PostgreSQL (never commit credentials or cluster data)
+/config/dev-db.local
+/config/mercado-pago-test.local
+/.runtime/noma-dev-db/
+/.runtime/noma-dev-next/
+/.runtime/noma-webhook-gateway/

@@ -96,6 +96,11 @@ enum PaymentProvider {
   MERCADO_PAGO
 }
 
+enum CheckoutChannel {
+  WEB
+  MOBILE
+}
+
 enum ShippingStrategy {
   SUPPLIER_API
   CARRIER_API
@@ -207,6 +212,7 @@ model Product {
   rating                  Decimal?           @db.Decimal(3, 2)
   reviewCount             Int?
   installmentText         String?
+  roomPreviewImage        String?
   popularityScore         Int                @default(0)
   internalNotes           String?
   hasColorMaterialOptions Boolean            @default(false)
@@ -565,9 +571,15 @@ model Order {
   shippingAddress          Json?
   mercadoPagoPreferenceId  String?         @unique @db.VarChar(120)
   mercadoPagoPaymentId     String?         @unique @db.VarChar(120)
+  mercadoPagoPaymentUpdatedAt DateTime?
+  mercadoPagoPaymentStatus String?         @db.VarChar(40)
+  mercadoPagoPaymentStatusDetail String?   @db.VarChar(100)
   mercadoPagoCheckoutUrl   String?         @db.VarChar(1000)
   externalReference        String          @unique @db.VarChar(80)
   checkoutIdempotencyKey   String          @unique @db.VarChar(120)
+  checkoutChannel          CheckoutChannel @default(WEB)
+  orderStatusTokenHash     String?         @unique @db.VarChar(64)
+  orderStatusTokenNonce    String?         @db.VarChar(64)
   sessionHash              String?         @db.VarChar(64)
   utmSource                String?         @db.VarChar(255)
   utmMedium                String?         @db.VarChar(255)

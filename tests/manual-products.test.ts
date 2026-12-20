@@ -57,7 +57,8 @@ describe("createManualProduct", () => {
   });
 
   it("cria fornecedor manual sem capacidades de sincronização e oferta BRL", async () => {
-    const created = await createManualProduct(baseInput);
+    const roomPreviewImage = "/images/room-previews/cadeira.webp";
+    const created = await createManualProduct({ ...baseInput, roomPreviewImage });
 
     expect(created).toMatchObject({ productId: "product-1", offerId: "offer-1", market: "BR", slug: "cadeira-lina" });
     expect(mocks.transaction.supplier.upsert).toHaveBeenCalledWith(expect.objectContaining({
@@ -71,6 +72,7 @@ describe("createManualProduct", () => {
         costPrice: 1200,
         sellingPrice: 2200,
         sourceUrl: "https://example.com/produto?id=10",
+        roomPreviewImage,
         active: true,
       }),
     }));

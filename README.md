@@ -119,6 +119,24 @@ worker/queue externo sem alterar o modelo ou a UI.
 externo autorizado; um pipeline futuro pode copiar os arquivos para storage/CDN
 próprio e trocar `url` sem afetar o frontend.
 
+### Visualização no cômodo
+
+No cadastro ou na edição de um produto, use o campo **Imagem para visualização no
+cômodo** para enviar um recorte ao Vercel Blob ou informar o caminho de um arquivo
+em `public/`. Prefira PNG ou WebP transparente. Salvar o campo vazio oculta o botão
+na página do produto. O recorte é compartilhado entre mercados e variantes.
+
+As migrações adicionam `Product.roomPreviewImage` e preenchem o campo do
+Sofá Algarve Minuano quando a oferta BR existe e o campo está vazio. O WebP do
+piloto foi recortado da foto frontal da NOMA. [Sofá Algarve Minuano](https://www.nomarooms.com/br/produto/sofa-algarve-minuano)
+
+Validação em PostgreSQL local e Chrome desktop e móvel simulado. O cadastro foi
+testado com e sem recorte, incluindo remoção e upload com Vercel Blob simulado.
+Na loja, foram conferidos a seleção e a troca de foto, o erro para arquivo
+inválido, o arraste por mouse e toque, o redimensionamento, a rotação, o reset,
+o download PNG e a ausência de envio da foto. O navegador aceita fotos de até
+25 MB e limita o lado maior do PNG exportado a 2.000 pixels.
+
 ## Configuração e segurança
 
 Veja `.env.example`. Valores relevantes:

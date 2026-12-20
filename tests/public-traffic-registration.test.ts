@@ -127,6 +127,7 @@ describe("registro server-side da loja publica", () => {
       nextRequest("https://noma.test/admin?utm_source=google"),
       nextRequest("https://noma.test/api/search/suggestions?q=sofa"),
       nextRequest("https://noma.test/images/noma/living-room.webp?utm_source=google"),
+      nextRequest(`https://noma.test/br/pedido/${`BR${"A".repeat(16)}`}/sucesso`, undefined, { "x-noma-return-gateway": "1" }),
       nextRequest("https://noma.test/br?utm_source=google", undefined, { rsc: "1" }),
       nextRequest("https://noma.test/br?utm_source=google", undefined, { "next-router-prefetch": "1" }),
     ]) {

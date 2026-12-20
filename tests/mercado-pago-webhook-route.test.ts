@@ -35,7 +35,7 @@ describe("Mercado Pago webhook route", () => {
 
   it("processa webhook moderno assinado", async () => {
     const response = await POST(webhookRequest(
-      "https://noma.test/api/webhooks/mercado-pago",
+      "https://noma.test/api/webhooks/mercado-pago?data.id=123&type=payment",
       { type: "payment", action: "payment.updated", data: { id: "123" } },
       { "x-signature": "ts=1,v1=abc", "x-request-id": "req-1" },
     ));
@@ -50,51 +50,130 @@ describe("Mercado Pago webhook route", () => {
     await expect(response.json()).resolves.toMatchObject({ received: true, updated: true });
   });
 
-  it("processa webhook legado id + topic sem confiar em status do payload", async () => {
+  it("rejeita notificacao sem o data.id oficial mesmo com id legado", async () => {
     const response = await POST(webhookRequest(
       "https://noma.test/api/webhooks/mercado-pago?id=456&topic=payment&status=approved",
       undefined,
     ));
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ received: false, reason: "missing_data_id" });
     expect(mocks.verifySignature).not.toHaveBeenCalled();
-    expect(mocks.applyPaymentUpdate).toHaveBeenCalledWith("456");
-    await expect(response.json()).resolves.toMatchObject({ received: true, updated: true });
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
   });
 
-  it("sem assinatura usa payment_id apenas para reconciliacao autenticada", async () => {
-    mocks.applyPaymentUpdate.mockResolvedValue({ updated: false, reason: "amount_mismatch" });
-
+  it("nao usa body.data.id como substituto do data.id da query", async () => {
     const response = await POST(webhookRequest(
-      "https://noma.test/api/webhooks/mercado-pago?payment_id=789&topic=payment",
-      { status: "approved" },
+      "https://noma.test/api/webhooks/mercado-pago?type=payment",
+      { type: "payment", data: { id: "789" } },
     ));
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ received: false, reason: "missing_data_id" });
     expect(mocks.verifySignature).not.toHaveBeenCalled();
-    expect(mocks.applyPaymentUpdate).toHaveBeenCalledWith("789");
-    await expect(response.json()).resolves.toEqual({
-      received: true,
-      updated: false,
-      reason: "amount_mismatch",
-    });
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
   });
 
-  it("com headers de assinatura incompletos ainda usa a consulta autenticada", async () => {
+  it("rejeita data.id duplicado na query antes da validacao", async () => {
     const response = await POST(webhookRequest(
-      "https://noma.test/api/webhooks/mercado-pago?id=790&topic=payment",
+      "https://noma.test/api/webhooks/mercado-pago?data.id=789&data.id=789&type=payment",
+      { type: "payment", data: { id: "789" } },
+    ));
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ received: false, reason: "duplicate_data_id" });
+    expect(mocks.verifySignature).not.toHaveBeenCalled();
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejeita data.id divergente entre query e body", async () => {
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=789&type=payment",
+      { type: "payment", data: { id: "790" } },
+    ));
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ received: false, reason: "payment_id_mismatch" });
+    expect(mocks.verifySignature).not.toHaveBeenCalled();
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+  });
+
+  it("sem segredo configurado falha fechado antes da consulta autenticada", async () => {
+    mocks.verifySignature.mockReturnValue({ verified: false, reason: "missing_secret" });
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=790&type=payment",
       {},
       { "x-request-id": "req-without-signature" },
     ));
 
+    expect(response.status).toBe(503);
+    expect(mocks.verifySignature).toHaveBeenCalledWith({
+      xSignature: null,
+      xRequestId: "req-without-signature",
+      dataId: "790",
+    });
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejeita webhook moderno sem assinatura quando o segredo esta configurado", async () => {
+    mocks.verifySignature.mockReturnValue({ verified: false, reason: "missing_signature_parts" });
+
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=791&type=payment",
+      { type: "payment", data: { id: "791" } },
+    ));
+
+    expect(response.status).toBe(401);
+    expect(mocks.verifySignature).toHaveBeenCalled();
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejeita timestamp de assinatura invalido antes da consulta autenticada", async () => {
+    mocks.verifySignature.mockReturnValue({ verified: false, reason: "invalid_signature_timestamp" });
+
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=792&type=payment",
+      { type: "payment", data: { id: "792" } },
+      { "x-signature": "ts=not-a-timestamp,v1=old", "x-request-id": "req-old" },
+    ));
+
+    expect(response.status).toBe(401);
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+  });
+
+  it("valida a assinatura antes de ignorar notificacoes que nao sao payment", async () => {
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=merchant-order-1&type=merchant_order",
+      { type: "merchant_order", data: { id: "merchant-order-1" } },
+      { "x-signature": "ts=1,v1=abc", "x-request-id": "req-merchant-order" },
+    ));
+
     expect(response.status).toBe(200);
-    expect(mocks.verifySignature).not.toHaveBeenCalled();
-    expect(mocks.applyPaymentUpdate).toHaveBeenCalledWith("790");
+    expect(mocks.verifySignature).toHaveBeenCalledWith({
+      xSignature: "ts=1,v1=abc",
+      xRequestId: "req-merchant-order",
+      dataId: "merchant-order-1",
+    });
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
+    await expect(response.json()).resolves.toEqual({ received: true, ignored: true });
+  });
+
+  it("rejeita notificacao nao-payment sem assinatura", async () => {
+    mocks.verifySignature.mockReturnValue({ verified: false, reason: "missing_signature_parts" });
+
+    const response = await POST(webhookRequest(
+      "https://noma.test/api/webhooks/mercado-pago?data.id=merchant-order-2&type=merchant_order",
+      { type: "merchant_order", data: { id: "merchant-order-2" } },
+    ));
+
+    expect(response.status).toBe(401);
+    expect(mocks.verifySignature).toHaveBeenCalled();
+    expect(mocks.applyPaymentUpdate).not.toHaveBeenCalled();
   });
 
   it("rejeita payment_id invalido antes de consultar o Mercado Pago", async () => {
     const response = await POST(webhookRequest(
-      "https://noma.test/api/webhooks/mercado-pago?id=not-a-payment&topic=payment",
+      "https://noma.test/api/webhooks/mercado-pago?data.id=not-a-payment&type=payment",
       {},
     ));
 
@@ -108,7 +187,7 @@ describe("Mercado Pago webhook route", () => {
     mocks.verifySignature.mockReturnValue({ verified: false, reason: "signature_mismatch" });
 
     const response = await POST(webhookRequest(
-      "https://noma.test/api/webhooks/mercado-pago",
+      "https://noma.test/api/webhooks/mercado-pago?data.id=123&type=payment",
       { type: "payment", data: { id: "123" } },
       { "x-signature": "ts=1,v1=invalid", "x-request-id": "req-1" },
     ));

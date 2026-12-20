@@ -8,14 +8,6 @@ import { MarketSwitcher } from "@/components/market-switcher";
 import { marketHomePath, searchPath, type Market } from "@/lib/market";
 import styles from "./noma-home.module.css";
 
-const links = [
-  { href: "#ambientes", label: "Ambientes" },
-  { href: "#colecoes", label: "Coleções" },
-  { href: "#planejados", label: "Planejados" },
-  { href: "#inspiracao", label: "Inspiração" },
-  { href: "#sobre", label: "Sobre" },
-];
-
 export function HomeHeader({
   market,
   surface = "overlay",
@@ -31,15 +23,12 @@ export function HomeHeader({
   const pathname = usePathname();
   const homePath = marketHomePath(market);
   const anchorPrefix = surface === "overlay" ? "" : homePath;
-  const navLinks = isUS
-    ? [
-        { href: `${anchorPrefix}#ambientes`, label: "Rooms" },
-        { href: `${anchorPrefix}#colecoes`, label: "Collections" },
-        { href: `${anchorPrefix}#planejados`, label: "Custom" },
-        { href: `${anchorPrefix}#inspiracao`, label: "Inspiration" },
-        { href: `${anchorPrefix}#sobre`, label: "About" },
-      ]
-    : links.map((link) => ({ ...link, href: `${anchorPrefix}${link.href}` }));
+  const navLinks = [
+    { href: `${anchorPrefix}#colecao-produtos`, label: isUS ? "Products" : "Produtos" },
+    { href: searchPath(market), label: isUS ? "Catalog" : "Catálogo" },
+    { href: `${homePath}/${isUS ? "about" : "sobre"}`, label: isUS ? "About" : "Sobre" },
+    { href: `${homePath}/${isUS ? "contact" : "contato"}`, label: isUS ? "Contact" : "Contato" },
+  ];
 
   useEffect(() => {
     const update = () => setScrolled(window.scrollY > 48);

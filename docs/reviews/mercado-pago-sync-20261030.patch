@@ -1,0 +1,1241 @@
+--- a/lib/orders.ts
++++ b/lib/orders.ts
+@@ -277,7 +277,10 @@
+   if (String(payment.id) !== normalizedPaymentId) {
+     return { updated: false, reason: "payment_id_mismatch" as const };
+   }
+-  const externalReference = sanitizeText(payment.external_reference ?? "", 80);
++  const externalReference = payment.external_reference;
++  if (typeof externalReference !== "string" || externalReference.length > 80 || externalReference !== sanitizeText(externalReference, 80)) {
++    return { updated: false, reason: "invalid_external_reference" as const };
++  }
+   if (!externalReference) return { updated: false, reason: "missing_external_reference" as const };
+   if (context.expectedExternalReference && externalReference !== context.expectedExternalReference) {
+     return { updated: false, reason: "external_reference_mismatch" as const };
+@@ -286,17 +289,21 @@
+     ?? env.MERCADO_PAGO_SELLER_USER_ID
+     ?? env.MERCADO_PAGO_TEST_SELLER_USER_ID;
+   const collectorId = normalizeMercadoPagoIdentifier(payment.collector_id);
+-  if (!collectorId || (expectedCollectorId && collectorId !== expectedCollectorId)) {
++  if (!expectedCollectorId) return { updated: false, reason: "missing_expected_seller" as const };
++  if (!collectorId || collectorId !== expectedCollectorId) {
+     return { updated: false, reason: "seller_mismatch" as const };
+   }
+   if (typeof payment.live_mode !== "boolean") {
+     return { updated: false, reason: "payment_environment_unknown" as const };
+   }
+-  if (env.MERCADO_PAGO_CREDENTIAL_ENVIRONMENT === "production" && !payment.live_mode) {
++  if (payment.live_mode !== (env.MERCADO_PAGO_CREDENTIAL_ENVIRONMENT !== "test")) {
+     return { updated: false, reason: "payment_environment_mismatch" as const };
+   }
+ 
+   const next = statusFromMercadoPago(payment);
++  if (!next) return { updated: false, reason: "unsupported_payment_status" as const };
++  const paymentUpdatedAt = paymentSourceDate(payment);
++  if (!paymentUpdatedAt) return { updated: false, reason: "missing_payment_update_date" as const };
+   const now = context.now ?? new Date();
+   for (let attempt = 0; attempt < PAYMENT_UPDATE_MAX_ATTEMPTS; attempt += 1) {
+     const order = await db.order.findUnique({ where: { externalReference } });
+@@ -306,17 +313,23 @@
+     if (order.currency !== "BRL" || payment.currency_id !== "BRL" || order.currency !== payment.currency_id) {
+       return { updated: false, reason: "currency_mismatch" as const };
+     }
+-    const amountValidation = validateMercadoPagoAmounts(order, payment);
++    const sourceValidation = validatePaymentSourceOrder(order, payment, normalizedPaymentId);
++    if (!sourceValidation.valid) return { updated: false, reason: sourceValidation.reason };
++    const amountValidation = next.paymentStatus === "APPROVED"
++      ? validateMercadoPagoAmounts(order, payment) : { valid: true } as const;
+     if (!amountValidation.valid) return { updated: false, reason: amountValidation.reason };
+ 
+-    const transition = resolvePaymentTransition(order, next, normalizedPaymentId);
++    const transition = resolveVersionedPaymentTransition(order, next, normalizedPaymentId, payment);
+     if (!transition.apply) return { updated: false, reason: transition.reason };
+ 
+     const updated = {
+       ...order,
+       mercadoPagoPaymentId: normalizedPaymentId,
+       paymentStatus: next.paymentStatus,
+-      status: next.orderStatus,
++      status: nextOrderStatusForPayment(order, next),
++      mercadoPagoPaymentUpdatedAt: paymentUpdatedAt,
++      mercadoPagoPaymentStatus: payment.status,
++      mercadoPagoPaymentStatusDetail: payment.status_detail?.slice(0, 100) ?? null,
+       paidAt: next.paymentStatus === "APPROVED" ? order.paidAt ?? approvedDate(payment) ?? now : order.paidAt,
+       cancelledAt: next.orderStatus === "CANCELLED" ? order.cancelledAt ?? now : order.cancelledAt,
+       refundedAt: next.orderStatus === "REFUNDED" ? order.refundedAt ?? now : order.refundedAt,
+@@ -327,9 +340,14 @@
+         status: order.status,
+         paymentStatus: order.paymentStatus,
+         mercadoPagoPaymentId: order.mercadoPagoPaymentId,
++        mercadoPagoPaymentUpdatedAt: order.mercadoPagoPaymentUpdatedAt,
++        updatedAt: order.updatedAt,
+       },
+       data: {
+         mercadoPagoPaymentId: updated.mercadoPagoPaymentId,
++        mercadoPagoPaymentUpdatedAt: updated.mercadoPagoPaymentUpdatedAt,
++        mercadoPagoPaymentStatus: updated.mercadoPagoPaymentStatus,
++        mercadoPagoPaymentStatusDetail: updated.mercadoPagoPaymentStatusDetail,
+         paymentStatus: updated.paymentStatus,
+         status: updated.status,
+         paidAt: updated.paidAt,
+@@ -401,13 +419,14 @@
+     ?? env.MERCADO_PAGO_SELLER_USER_ID
+     ?? env.MERCADO_PAGO_TEST_SELLER_USER_ID;
+   const collectorId = normalizeMercadoPagoIdentifier(payment.collector_id);
+-  if (!collectorId || (expectedCollectorId && collectorId !== expectedCollectorId)) {
++  if (!expectedCollectorId) return { ready: false, reason: "missing_expected_seller" as const };
++  if (!collectorId || collectorId !== expectedCollectorId) {
+     return { ready: false, reason: "seller_mismatch" as const };
+   }
+   if (typeof payment.live_mode !== "boolean") {
+     return { ready: false, reason: "payment_environment_unknown" as const };
+   }
+-  if (env.MERCADO_PAGO_CREDENTIAL_ENVIRONMENT === "production" && !payment.live_mode) {
++  if (payment.live_mode !== (env.MERCADO_PAGO_CREDENTIAL_ENVIRONMENT !== "test")) {
+     return { ready: false, reason: "payment_environment_mismatch" as const };
+   }
+   if (order.currency !== "BRL" || payment.currency_id !== "BRL" || order.currency !== payment.currency_id) {
+@@ -415,11 +434,14 @@
+   }
+   const preferenceValidation = validateMercadoPagoPreference(order, payment);
+   if (!preferenceValidation.valid) return { ready: false, reason: preferenceValidation.reason };
+-  const amounts = validateMercadoPagoAmounts(order, payment);
++  const next = statusFromMercadoPago(payment);
++  if (!next) return { ready: false, reason: "unsupported_payment_status" as const };
++  const sourceValidation = validatePaymentSourceOrder(order, payment, normalizedPaymentId);
++  if (!sourceValidation.valid) return { ready: false, reason: sourceValidation.reason };
++  const amounts = next.paymentStatus === "APPROVED"
++    ? validateMercadoPagoAmounts(order, payment) : { valid: true } as const;
+   if (!amounts.valid) return { ready: false, reason: amounts.reason };
+-
+-  const next = statusFromMercadoPago(payment);
+-  const transition = resolvePaymentTransition(order, next, normalizedPaymentId);
++  const transition = resolveVersionedPaymentTransition(order, next, normalizedPaymentId, payment);
+   if (!transition.apply) return { ready: false, reason: transition.reason };
+   return {
+     ready: true,
+@@ -428,7 +450,7 @@
+     currentPaymentStatus: order.paymentStatus,
+     currentOrderStatus: order.status,
+     nextPaymentStatus: next.paymentStatus,
+-    nextOrderStatus: next.orderStatus,
++    nextOrderStatus: nextOrderStatusForPayment(order, next),
+   } as const;
+ }
+ 
+@@ -679,9 +701,12 @@
+ function statusFromMercadoPago(payment: MercadoPagoPayment) {
+   switch (payment.status) {
+     case "approved":
++      if (payment.status_detail === "partially_refunded" || Number(payment.transaction_amount_refunded) > 0) {
++        return { paymentStatus: "REFUNDED" as const, orderStatus: "REFUNDED" as const };
++      }
+       return { paymentStatus: "APPROVED" as const, orderStatus: "PAID" as const };
+     case "rejected":
+-      return { paymentStatus: "REJECTED" as const, orderStatus: "PENDING_PAYMENT" as const };
++      return { paymentStatus: "REJECTED" as const, orderStatus: "CANCELLED" as const };
+     case "cancelled":
+       return { paymentStatus: "CANCELLED" as const, orderStatus: "CANCELLED" as const };
+     case "refunded":
+@@ -691,14 +716,39 @@
+     case "in_mediation":
+     case "authorized":
+       return { paymentStatus: "IN_PROCESS" as const, orderStatus: "PENDING_PAYMENT" as const };
++    case "pending":
++      return { paymentStatus: "PENDING" as const, orderStatus: "PENDING_PAYMENT" as const };
+     default:
+-      return { paymentStatus: "PENDING" as const, orderStatus: "PENDING_PAYMENT" as const };
+-  }
+-}
+-
+-type MercadoPagoStatus = ReturnType<typeof statusFromMercadoPago>;
+-
+-function resolvePaymentTransition(order: Order, next: MercadoPagoStatus, paymentId: string):
++      return null;
++  }
++}
++
++type MercadoPagoStatus = NonNullable<ReturnType<typeof statusFromMercadoPago>>;
++
++function nextOrderStatusForPayment(order: Order, next: MercadoPagoStatus) {
++  // A dispute blocks payment eligibility without erasing physical fulfillment.
++  // Once resolved, another approval must never make a shipped order dispatchable again.
++  if (next.paymentStatus === "IN_PROCESS" && ["PROCESSING", "SHIPPED", "DELIVERED"].includes(order.status)) {
++    return order.status;
++  }
++  return next.paymentStatus === "APPROVED" && ["PAID", "PROCESSING", "SHIPPED", "DELIVERED"].includes(order.status)
++    ? order.status : next.orderStatus;
++}
++
++function resolveVersionedPaymentTransition(order: Order, next: MercadoPagoStatus, paymentId: string, payment: MercadoPagoPayment) {
++  const transition = resolvePaymentTransition(order, next, paymentId, payment.status === "in_mediation");
++  // Persist newer evidence even if the business status is unchanged, and hydrate
++  // legacy records only after all identity and amount checks have passed.
++  // Otherwise an old mediation snapshot could supersede a newer approval.
++  const sourceDate = paymentSourceDate(payment);
++  if (!transition.apply && transition.reason === "duplicate_payment_update" && sourceDate
++    && (!order.mercadoPagoPaymentUpdatedAt || sourceDate > order.mercadoPagoPaymentUpdatedAt)) {
++    return { apply: true } as const;
++  }
++  return transition;
++}
++
++function resolvePaymentTransition(order: Order, next: MercadoPagoStatus, paymentId: string, inMediation = false):
+   | { apply: true }
+   | { apply: false; reason: "duplicate_payment_update" | "out_of_order_payment_update" | "different_payment_in_progress" } {
+   const existingPaymentId = order.mercadoPagoPaymentId;
+@@ -712,7 +762,7 @@
+   const paidOrder = order.paymentStatus === "APPROVED"
+     || ["PAID", "PROCESSING", "SHIPPED", "DELIVERED"].includes(order.status);
+   if (paidOrder) {
+-    if (next.paymentStatus === "REFUNDED" && sameOrUnboundPayment) return { apply: true };
++    if ((next.paymentStatus === "REFUNDED" || inMediation) && sameOrUnboundPayment) return { apply: true };
+     if (next.paymentStatus === "APPROVED" && sameOrUnboundPayment) {
+       return samePayment ? { apply: false, reason: "duplicate_payment_update" } : { apply: true };
+     }
+@@ -824,6 +874,43 @@
+   return null;
+ }
+ 
++function paymentSourceDate(payment: MercadoPagoPayment) {
++  if (typeof payment.date_last_updated !== "string") return null;
++  const date = new Date(payment.date_last_updated);
++  return Number.isFinite(date.getTime()) ? date : null;
++}
++
++function validatePaymentSourceOrder(order: Order, payment: MercadoPagoPayment, paymentId: string) {
++  const sourceDate = paymentSourceDate(payment);
++  if (!sourceDate) return { valid: false, reason: "missing_payment_update_date" } as const;
++  if (order.mercadoPagoPaymentId === paymentId && order.mercadoPagoPaymentUpdatedAt
++    && sourceDate < order.mercadoPagoPaymentUpdatedAt) {
++    return { valid: false, reason: "out_of_order_payment_update" } as const;
++  }
++  if (order.mercadoPagoPaymentId === paymentId && order.mercadoPagoPaymentUpdatedAt
++    && sourceDate.getTime() === order.mercadoPagoPaymentUpdatedAt.getTime()
++    && order.mercadoPagoPaymentStatus && payment.status !== order.mercadoPagoPaymentStatus) {
++    return { valid: false, reason: "conflicting_payment_update" } as const;
++  }
++  if (order.paymentProvider !== "MERCADO_PAGO" || order.market !== "BR") {
++    return { valid: false, reason: "order_provider_mismatch" } as const;
++  }
++  if (payment.metadata?.noma_order_id != null && payment.metadata.noma_order_id !== order.id
++    || payment.metadata?.noma_order_number != null && payment.metadata.noma_order_number !== order.publicOrderNumber) {
++    return { valid: false, reason: "order_metadata_mismatch" } as const;
++  }
++  return { valid: true } as const;
++}
++
++/** Mandatory guard for any future dispatch integration. Admin currently only reads orders. */
++export function canReleaseOrderForShipping(order: Pick<Order,
++  "paymentStatus" | "status" | "paidAt" | "mercadoPagoPaymentId" | "mercadoPagoPaymentStatus" | "mercadoPagoPaymentUpdatedAt"
++>) {
++  return order.paymentStatus === "APPROVED" && order.mercadoPagoPaymentStatus === "approved"
++    && !!order.paidAt && !!order.mercadoPagoPaymentId && !!order.mercadoPagoPaymentUpdatedAt
++    && ["PAID", "PROCESSING"].includes(order.status);
++}
++
+ function validateMercadoPagoPreference(
+   order: Pick<Order, "mercadoPagoPreferenceId">,
+   payment: MercadoPagoPayment,
+@@ -886,24 +973,29 @@
+   const shippingAmount = payment.shipping_amount == null
+     ? orderShipping === 0 ? 0 : null
+     : moneyToCents(payment.shipping_amount);
+-  if (transactionAmount == null || shippingAmount == null) {
++  const consolidated = transactionAmount === orderTotal
++    && (payment.shipping_amount == null || shippingAmount === 0);
++  if (transactionAmount == null || (!consolidated && shippingAmount == null)) {
+     return { valid: false, reason: "missing_payment_amounts" };
+   }
+-  if (transactionAmount !== orderSubtotal) return { valid: false, reason: "amount_mismatch" };
+-  if (shippingAmount !== orderShipping) return { valid: false, reason: "shipping_amount_mismatch" };
+-  if (transactionAmount + shippingAmount !== orderTotal) {
++  if (!consolidated && transactionAmount !== orderSubtotal) return { valid: false, reason: "amount_mismatch" };
++  if (!consolidated && shippingAmount !== orderShipping) return { valid: false, reason: "shipping_amount_mismatch" };
++  if (!consolidated && transactionAmount + (shippingAmount ?? 0) !== orderTotal) {
+     return { valid: false, reason: "amount_mismatch" };
+   }
+ 
+   const couponAmount = optionalMoneyToCents(payment.coupon_amount);
+   if (couponAmount == null) return { valid: false, reason: "missing_payment_amounts" };
+-  if (couponAmount !== 0) return { valid: false, reason: "unsupported_payment_discount" };
++  if (couponAmount > orderTotal) return { valid: false, reason: "unsupported_payment_discount" };
+ 
+   const overpaidAmount = optionalMoneyToCents(payment.transaction_details?.overpaid_amount);
+   if (overpaidAmount == null) return { valid: false, reason: "missing_payment_amounts" };
+   if (overpaidAmount !== 0) return { valid: false, reason: "unsupported_payment_adjustment" };
+ 
+   const rawTotalPaidAmount = payment.transaction_details?.total_paid_amount;
++  if (couponAmount > 0 && rawTotalPaidAmount == null) {
++    return { valid: false, reason: "unsupported_payment_discount" };
++  }
+   if (rawTotalPaidAmount != null) {
+     const totalPaidAmount = moneyToCents(rawTotalPaidAmount);
+     if (totalPaidAmount == null) return { valid: false, reason: "missing_payment_amounts" };
+@@ -911,7 +1003,7 @@
+     // product component plus the shipping component above. Financing interest
+     // can affect what the buyer pays without changing the order amount, so it
+     // must not be used to replace or double-count those components.
+-    if (totalPaidAmount < orderTotal) {
++    if (totalPaidAmount + couponAmount < orderTotal) {
+       return { valid: false, reason: "total_paid_amount_mismatch" };
+     }
+   }
+--- a/lib/mercado-pago.ts
++++ b/lib/mercado-pago.ts
+@@ -50,6 +50,7 @@
+   currency_id: string;
+   external_reference?: string | null;
+   date_approved?: string | null;
++  date_last_updated?: string | null;
+   metadata?: Record<string, unknown> | null;
+ };
+ 
+@@ -85,6 +86,9 @@
+   const token = requireMercadoPagoAccessToken();
+   const response = await fetch(`${MERCADO_PAGO_API_BASE}/v1/payments/${encodeURIComponent(paymentId)}`, {
+     method: "GET",
++    cache: "no-store",
++    redirect: "error",
++    signal: AbortSignal.timeout(10_000),
+     headers: {
+       authorization: `Bearer ${token}`,
+       "content-type": "application/json",
+@@ -93,8 +97,43 @@
+ 
+   const payload = await safeJson(response);
+   if (!response.ok) throw new MercadoPagoApiError("payment_fetch_failed", response.status);
+-  if (!payload || typeof payload !== "object") throw new MercadoPagoApiError("payment_invalid_response", response.status);
++  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new MercadoPagoApiError("payment_invalid_response", response.status);
+   return payload as MercadoPagoPayment;
++}
++
++// Discovery only: every selected ID must still be fetched and validated by the
++// reconciliation service. Never infer approval from a search response.
++export async function searchMercadoPagoPaymentIds(externalReference: string) {
++  if (!/^NOMA-BR[A-Z0-9]{1,30}$/.test(externalReference)) {
++    throw new MercadoPagoApiError("invalid_external_reference", 400);
++  }
++  const query = new URLSearchParams({ external_reference: externalReference, limit: "100", offset: "0", sort: "date_created", criteria: "desc" });
++  const response = await fetch(`${MERCADO_PAGO_API_BASE}/v1/payments/search?${query}`, {
++    method: "GET",
++    cache: "no-store",
++    redirect: "error",
++    signal: AbortSignal.timeout(10_000),
++    headers: { authorization: `Bearer ${requireMercadoPagoAccessToken()}`, accept: "application/json" },
++  });
++  const payload = objectRecord(await safeJson(response));
++  if (!response.ok) throw new MercadoPagoApiError("payment_search_failed", response.status);
++  const paging = objectRecord(payload?.paging);
++  if (!Array.isArray(payload?.results) || !Number.isSafeInteger(paging?.total)
++    || Number(paging?.total) !== payload.results.length || payload.results.length > 100) {
++    throw new MercadoPagoApiError("payment_search_incomplete", 502);
++  }
++  const ids: string[] = [];
++  for (const result of payload.results) {
++    const payment = objectRecord(result);
++    const id = payment?.id;
++    if (payment?.external_reference !== externalReference
++      || !(typeof id === "string" || typeof id === "number" && Number.isSafeInteger(id))
++      || !/^\d{1,32}$/.test(String(id))) {
++      throw new MercadoPagoApiError("payment_search_invalid_response", 502);
++    }
++    ids.push(String(id));
++  }
++  return [...new Set(ids)];
+ }
+ 
+ export function verifyMercadoPagoWebhookSignature(input: {
+@@ -156,14 +195,8 @@
+ 
+ export function safeMercadoPagoErrorLog(error: unknown) {
+   if (!(error instanceof MercadoPagoApiError)) return { code: "unknown" };
+-  return {
+-    code: error.code,
+-    status: error.status,
+-    message: error.responseBody?.message ?? null,
+-    error: error.responseBody?.error ?? null,
+-    cause: error.responseBody?.cause ?? [],
+-    responseBody: error.responseBody,
+-  };
++  // Provider error text may echo request data or credentials. Log codes only.
++  return { code: error.code, status: error.status };
+ }
+ 
+ function requireMercadoPagoAccessToken() {
+--- a/app/api/webhooks/mercado-pago/route.ts
++++ b/app/api/webhooks/mercado-pago/route.ts
+@@ -15,7 +15,8 @@
+ export async function POST(request: NextRequest) {
+   let body: MercadoPagoWebhookBody = {};
+   try {
+-    body = await request.json();
++    const parsed = await request.json();
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
+   } catch {
+     // IPN legado pode enviar apenas query string, sem corpo JSON.
+   }
+@@ -57,6 +58,10 @@
+     // somente para buscar e validar o pagamento na API autenticada.
+     const result = await applyMercadoPagoPaymentUpdate(notification.paymentId);
+     logNotification(notification, result);
++    if (["concurrent_payment_update", "missing_expected_seller", "payment_environment_unknown",
++      "missing_payment_update_date", "conflicting_payment_update"].includes(result.reason ?? "")) {
++      return NextResponse.json({ received: false, ...result }, { status: 503 });
++    }
+     const status = result.reason === "invalid_payment_id" ? 400 : 200;
+     return NextResponse.json({ received: true, ...result }, { status });
+   } catch (error) {
+@@ -138,7 +143,7 @@
+ function logNotification(notification: Notification, result: { updated: boolean; reason?: string }) {
+   console.info("[Mercado Pago webhook] processed notification", JSON.stringify({
+     format: notification.format,
+-    topic: notification.topic,
++    topic: notification.isPayment ? "payment" : "other",
+     signature: notification.signature,
+     updated: result.updated,
+     reason: result.reason ?? null,
+--- /dev/null
++++ b/lib/mercado-pago-reconciliation-cli.ts
+@@ -0,0 +1,39 @@
++// No credentials, database or network imports: this command's safety contract is
++// independently testable before the runtime dependencies are loaded.
++export function parsePaymentReconciliationArgs(args: string[]) {
++  const [mode, order, paymentId, confirmation, ...extra] = args;
++  if ((mode !== "--check" && mode !== "--apply") || !/^BR[A-Z0-9]{1,30}$/.test(order ?? "")
++    || (paymentId != null && !/^\d{1,32}$/.test(paymentId)) || extra.length) {
++    throw new Error("invalid_arguments");
++  }
++  if (mode === "--apply" && (!paymentId || confirmation !== `confirm:${order}:${paymentId}`)) {
++    throw new Error("explicit_pair_confirmation_required");
++  }
++  if (mode === "--check" && confirmation) throw new Error("invalid_arguments");
++  return { mode, order, paymentId } as const;
++}
++
++type Inspection = { ready: boolean; reason?: string; nextPaymentStatus?: string; nextOrderStatus?: string };
++type Dependencies = {
++  inspect: (order: string, paymentId: string) => Promise<Inspection>;
++  apply: (order: string, paymentId: string) => Promise<{ updated: boolean; reason?: string; paymentStatus?: string; orderStatus?: string }>;
++  discover: (order: string) => Promise<string[]>;
++};
++
++export async function runPaymentReconciliation(
++  command: ReturnType<typeof parsePaymentReconciliationArgs>, dependencies: Dependencies,
++) {
++  let paymentId = command.paymentId;
++  if (!paymentId) {
++    const candidates = await dependencies.discover(command.order);
++    if (candidates.length !== 1) {
++      return { ready: false, reason: candidates.length ? "ambiguous_payments" : "no_payments_found", candidates };
++    }
++    [paymentId] = candidates;
++  }
++  const inspection = await dependencies.inspect(command.order, paymentId);
++  if (command.mode === "--check" || !inspection.ready) return { ...inspection, paymentId };
++  // Re-fetch the official payment at application time; never apply a dry-run
++  // snapshot or force a transition after concurrent changes.
++  return { ...await dependencies.apply(command.order, paymentId), paymentId };
++}
+--- /dev/null
++++ b/scripts/reconcile-mercado-pago.ts
+@@ -0,0 +1,49 @@
++import { parsePaymentReconciliationArgs, runPaymentReconciliation } from "../lib/mercado-pago-reconciliation-cli";
++
++async function main() {
++  // Validate intent before importing anything that can connect to a service.
++  const command = parsePaymentReconciliationArgs(process.argv.slice(2));
++  if (!process.env.DATABASE_URL || !process.env.MERCADO_PAGO_ACCESS_TOKEN
++    || !process.env.MERCADO_PAGO_SELLER_USER_ID && !process.env.MERCADO_PAGO_TEST_SELLER_USER_ID
++    || !["test", "production"].includes(process.env.MERCADO_PAGO_CREDENTIAL_ENVIRONMENT ?? "")) {
++    throw new Error("explicit_reconciliation_environment_required");
++  }
++  const { db } = await import("../lib/db");
++  try {
++    const { inspectMercadoPagoPaymentReconciliation, applyMercadoPagoPaymentUpdate } = await import("../lib/orders");
++    const { searchMercadoPagoPaymentIds } = await import("../lib/mercado-pago");
++    const result = await runPaymentReconciliation(command, {
++      inspect: inspectMercadoPagoPaymentReconciliation,
++      discover: async (orderNumber) => {
++        const order = await db.order.findUnique({ where: { publicOrderNumber: orderNumber }, select: { externalReference: true } });
++        if (!order) throw new Error("order_not_found");
++        return searchMercadoPagoPaymentIds(order.externalReference);
++      },
++      apply: async (orderNumber, paymentId) => {
++        const order = await db.order.findUnique({ where: { publicOrderNumber: orderNumber }, select: { externalReference: true } });
++        if (!order) throw new Error("order_not_found");
++        return applyMercadoPagoPaymentUpdate(paymentId, { expectedExternalReference: order.externalReference });
++      },
++    });
++    // This allowlist deliberately excludes provider payloads and error messages.
++    process.stdout.write(`${JSON.stringify({
++      mode: command.mode, order: command.order, paymentId: "paymentId" in result ? result.paymentId : command.paymentId,
++      ready: "ready" in result ? result.ready : undefined,
++      updated: "updated" in result ? result.updated : undefined,
++      reason: result.reason,
++      candidates: "candidates" in result ? result.candidates : undefined,
++      nextPaymentStatus: "nextPaymentStatus" in result ? result.nextPaymentStatus : undefined,
++      nextOrderStatus: "nextOrderStatus" in result ? result.nextOrderStatus : undefined,
++      paymentStatus: "paymentStatus" in result ? result.paymentStatus : undefined,
++      orderStatus: "orderStatus" in result ? result.orderStatus : undefined,
++    })}\n`);
++    if (!("ready" in result && result.ready) && !("updated" in result && result.updated)) process.exitCode = 2;
++  } finally {
++    await db.$disconnect();
++  }
++}
++
++main().catch(() => {
++  process.stderr.write("reconciliation_failed: review arguments, configuration or service availability; no force applied\n");
++  process.exitCode = 1;
++});
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -570,6 +570,9 @@
+   shippingAddress          Json?
+   mercadoPagoPreferenceId  String?         @unique @db.VarChar(120)
+   mercadoPagoPaymentId     String?         @unique @db.VarChar(120)
++  mercadoPagoPaymentUpdatedAt DateTime?
++  mercadoPagoPaymentStatus String?         @db.VarChar(40)
++  mercadoPagoPaymentStatusDetail String?   @db.VarChar(100)
+   mercadoPagoCheckoutUrl   String?         @db.VarChar(1000)
+   externalReference        String          @unique @db.VarChar(80)
+   checkoutIdempotencyKey   String          @unique @db.VarChar(120)
+--- /dev/null
++++ b/prisma/migrations/20261018000000_order_status_credentials/migration.sql
+@@ -0,0 +1,17 @@
++ALTER TABLE "Order"
++  ADD COLUMN "orderStatusTokenHash" VARCHAR(64),
++  ADD COLUMN "orderStatusTokenNonce" VARCHAR(64);
++
++CREATE UNIQUE INDEX "Order_orderStatusTokenHash_key"
++  ON "Order"("orderStatusTokenHash");
++
++ALTER TABLE "Order"
++  ADD CONSTRAINT "Order_orderStatusCredential_complete_check"
++  CHECK (
++    ("orderStatusTokenHash" IS NULL AND "orderStatusTokenNonce" IS NULL)
++    OR
++    (
++      "orderStatusTokenHash" ~ '^[0-9a-f]{64}$'
++      AND "orderStatusTokenNonce" ~ '^[A-Za-z0-9_-]{43}$'
++    )
++  );
+--- /dev/null
++++ b/prisma/migrations/20261020000000_checkout_channel/migration.sql
+@@ -0,0 +1,4 @@
++CREATE TYPE "CheckoutChannel" AS ENUM ('WEB', 'MOBILE');
++
++ALTER TABLE "Order"
++  ADD COLUMN "checkoutChannel" "CheckoutChannel" NOT NULL DEFAULT 'WEB';
+--- /dev/null
++++ b/prisma/migrations/20261030000000_mercado_pago_payment_evidence/migration.sql
+@@ -0,0 +1,5 @@
++-- Additive only. Apply after approval, before publishing the new application.
++ALTER TABLE "Order"
++  ADD COLUMN "mercadoPagoPaymentUpdatedAt" TIMESTAMP(3),
++  ADD COLUMN "mercadoPagoPaymentStatus" VARCHAR(40),
++  ADD COLUMN "mercadoPagoPaymentStatusDetail" VARCHAR(100);
+--- a/vitest.config.mts
++++ b/vitest.config.mts
+@@ -2,6 +2,8 @@
+ import { defineConfig } from "vitest/config";
+ 
+ export default defineConfig({
++  // Tests must use synthetic configuration, never automatically load .env files.
++  envDir: false,
+   resolve: { alias: { "@": fileURLToPath(new URL(".", import.meta.url)), "server-only": fileURLToPath(new URL("tests/server-only.ts", import.meta.url)) } },
+   test: {
+     environment: "node",
+--- a/tests/orders.test.ts
++++ b/tests/orders.test.ts
+@@ -19,6 +19,10 @@
+ }));
+ 
+ vi.mock("@/lib/db", () => ({ db: mocks.db }));
++vi.mock("@/lib/env", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@/lib/env")>();
++  return { ...actual, env: { ...actual.env, MERCADO_PAGO_SELLER_USER_ID: "654321" } };
++});
+ 
+ import {
+   ASSISTED_PURCHASE_THRESHOLD,
+@@ -565,7 +569,7 @@
+   it("webhook duplicado nao duplica evento de compra confirmada", async () => {
+     mocks.db.order.findUnique
+       .mockResolvedValueOnce(orderFixture({ paymentStatus: "PENDING" }))
+-      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123" }));
++      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123", mercadoPagoPaymentUpdatedAt: new Date("2026-09-03T12:00:00Z"), mercadoPagoPaymentStatus: "approved" }));
+     mocks.db.order.update.mockImplementation(async ({ data }) => ({ ...orderFixture(), ...data }));
+     const getPayment = vi.fn(async () => paymentFixture());
+ 
+@@ -806,7 +810,7 @@
+     mocks.db.order.findUnique.mockResolvedValue(orderFixture());
+ 
+     const result = await applyMercadoPagoPaymentUpdate("123", {
+-      getPayment: async () => paymentFixture({ coupon_amount: 10 }),
++      getPayment: async () => paymentFixture({ coupon_amount: 10, transaction_details: null }),
+     });
+ 
+     expect(result).toEqual({ updated: false, reason: "unsupported_payment_discount" });
+@@ -887,6 +891,9 @@
+       externalReference: "NOMA-BRORDER0001",
+       paymentStatus: "PENDING",
+       mercadoPagoPaymentId: null,
++    mercadoPagoPaymentUpdatedAt: null,
++    mercadoPagoPaymentStatus: null,
++    mercadoPagoPaymentStatusDetail: null,
+     });
+ 
+     const result = await reconcileMercadoPagoReturn("BRORDER0001", "123", {
+@@ -981,9 +988,9 @@
+       getPayment: async () => paymentFixture({ status: "rejected", date_approved: "" }),
+     });
+ 
+-    expect(result).toMatchObject({ updated: true, paymentStatus: "REJECTED", orderStatus: "PENDING_PAYMENT" });
++    expect(result).toMatchObject({ updated: true, paymentStatus: "REJECTED", orderStatus: "CANCELLED" });
+     expect(mocks.db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+-      data: expect.objectContaining({ paymentStatus: "REJECTED", status: "PENDING_PAYMENT", paidAt: null }),
++      data: expect.objectContaining({ paymentStatus: "REJECTED", status: "CANCELLED", paidAt: null }),
+     }));
+   });
+ 
+@@ -1040,8 +1047,8 @@
+       }),
+     });
+ 
+-    expect(result).toEqual({ updated: false, reason: "unsupported_partial_refund" });
+-    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++    expect(result).toMatchObject({ updated: true, paymentStatus: "REFUNDED", orderStatus: "REFUNDED" });
++    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
+   });
+ 
+   it("ignora reembolso de outro payment_id depois de uma aprovacao", async () => {
+@@ -1062,7 +1069,7 @@
+   it("repete leitura quando uma transicao concorrente vence a escrita condicional", async () => {
+     mocks.db.order.findUnique
+       .mockResolvedValueOnce(orderFixture({ paymentStatus: "PENDING" }))
+-      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123" }));
++      .mockResolvedValueOnce(orderFixture({ paymentStatus: "APPROVED", status: "PAID", mercadoPagoPaymentId: "123", mercadoPagoPaymentUpdatedAt: new Date("2026-09-03T12:00:00Z"), mercadoPagoPaymentStatus: "approved" }));
+     mocks.db.order.updateMany.mockResolvedValueOnce({ count: 0 });
+ 
+     const result = await applyMercadoPagoPaymentUpdate("123", { getPayment: async () => paymentFixture() });
+@@ -1297,6 +1304,9 @@
+     shippingAddress: shippingAddressFixture({ postalCode: "01310100" }),
+     mercadoPagoPreferenceId: "pref-1",
+     mercadoPagoPaymentId: null,
++    mercadoPagoPaymentUpdatedAt: null,
++    mercadoPagoPaymentStatus: null,
++    mercadoPagoPaymentStatusDetail: null,
+     mercadoPagoCheckoutUrl: null,
+     externalReference: "NOMA-BRORDER0001",
+     checkoutIdempotencyKey: "idem-base-0001",
+@@ -1381,6 +1391,7 @@
+     currency_id: "BRL",
+     external_reference: "NOMA-BRORDER0001",
+     date_approved: "2026-09-03T12:00:00.000Z",
++    date_last_updated: "2026-09-03T12:00:00.000Z",
+     ...overrides,
+   };
+ }
+--- a/tests/mercado-pago-test-environment.test.ts
++++ b/tests/mercado-pago-test-environment.test.ts
+@@ -63,6 +63,9 @@
+       "https://api.mercadopago.com/v1/payments/184075794385",
+       {
+         method: "GET",
++        cache: "no-store",
++        redirect: "error",
++        signal: expect.any(AbortSignal),
+         headers: {
+           authorization: "Bearer APP_USR-unit-test-token-never-operational",
+           "content-type": "application/json",
+--- /dev/null
++++ b/tests/mercado-pago-sync.test.ts
+@@ -0,0 +1,290 @@
++import { createHmac } from "node:crypto";
++import { NextRequest } from "next/server";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  env: {
++    MERCADO_PAGO_ACCESS_TOKEN: "unit-test-only-never-operational-token",
++    MERCADO_PAGO_WEBHOOK_SECRET: "unit-test-only-webhook-secret",
++    MERCADO_PAGO_SELLER_USER_ID: "654321" as string | undefined,
++    MERCADO_PAGO_CREDENTIAL_ENVIRONMENT: "production",
++  },
++  db: { order: { findUnique: vi.fn(), updateMany: vi.fn() }, nomaPurchaseIntentEvent: { create: vi.fn() } },
++}));
++vi.mock("@/lib/db", () => ({ db: mocks.db }));
++vi.mock("@/lib/env", () => ({ env: mocks.env }));
++
++import { POST } from "@/app/api/webhooks/mercado-pago/route";
++import { applyMercadoPagoPaymentUpdate, canReleaseOrderForShipping, inspectMercadoPagoPaymentReconciliation } from "@/lib/orders";
++import { MercadoPagoApiError, safeMercadoPagoErrorLog, searchMercadoPagoPaymentIds } from "@/lib/mercado-pago";
++
++const SOURCE_DATE = "2026-10-29T12:00:00.000Z";
++const secret = "unit-test-only-webhook-secret";
++const baseOrder = () => ({
++  id: "simulated-order", publicOrderNumber: "BR86FA0CF18D514907", market: "BR",
++  externalReference: "NOMA-BR86FA0CF18D514907", currency: "BRL", paymentProvider: "MERCADO_PAGO",
++  status: "PENDING_PAYMENT", paymentStatus: "PENDING", subtotal: 20, shippingAmount: 169, total: 189,
++  mercadoPagoPaymentId: null as string | null, mercadoPagoPreferenceId: "simulated-preference",
++  mercadoPagoPaymentUpdatedAt: null as Date | null, mercadoPagoPaymentStatus: null as string | null,
++  mercadoPagoPaymentStatusDetail: null as string | null, paidAt: null as Date | null,
++  cancelledAt: null, refundedAt: null, updatedAt: new Date(SOURCE_DATE),
++  productId: "product", offerId: "offer", productSlugSnapshot: "simulated-product",
++});
++const basePayment = () => ({
++  id: 184917529355, status: "approved", status_detail: "accredited", live_mode: true,
++  collector_id: 654321, external_reference: "NOMA-BR86FA0CF18D514907", currency_id: "BRL",
++  transaction_amount: 20, shipping_amount: 169, coupon_amount: 0, transaction_amount_refunded: 0,
++  transaction_details: { total_paid_amount: 189, overpaid_amount: 0 },
++  preference_id: "simulated-preference", date_last_updated: SOURCE_DATE, date_approved: SOURCE_DATE,
++  metadata: { noma_order_id: "simulated-order", noma_order_number: "BR86FA0CF18D514907" },
++});
++
++describe("simulated official API + real HMAC + webhook + conditional persistence", () => {
++  let order: ReturnType<typeof baseOrder>;
++  let payment: Record<string, unknown>;
++  let fetchMock: ReturnType<typeof vi.fn>;
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++    vi.spyOn(console, "info").mockImplementation(() => undefined);
++    vi.spyOn(console, "error").mockImplementation(() => undefined);
++    mocks.env.MERCADO_PAGO_SELLER_USER_ID = "654321";
++    order = baseOrder();
++    payment = basePayment();
++    mocks.db.order.findUnique.mockImplementation(async () => ({ ...order }));
++    mocks.db.order.updateMany.mockImplementation(async ({ where, data }) => {
++      if (Object.entries(where).some(([key, value]) => order[key as keyof typeof order] !== value)) return { count: 0 };
++      Object.assign(order, data, { updatedAt: new Date(order.updatedAt.getTime() + 1) });
++      return { count: 1 };
++    });
++    mocks.db.nomaPurchaseIntentEvent.create.mockResolvedValue({ id: "simulated-event" });
++    fetchMock = vi.fn(async () => Response.json(payment));
++    vi.stubGlobal("fetch", fetchMock);
++  });
++  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
++
++  it("Pix aprovado: R$20 + R$169 = R$189; libera somente com prova oficial", async () => {
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(false);
++    const response = await POST(notification());
++    expect(response.status).toBe(200);
++    expect(order).toMatchObject({ status: "PAID", paymentStatus: "APPROVED", mercadoPagoPaymentId: "184917529355" });
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(true);
++    expect(fetchMock).toHaveBeenCalledWith("https://api.mercadopago.com/v1/payments/184917529355", expect.objectContaining({ cache: "no-store", redirect: "error" }));
++  });
++
++  it.each([
++    ["cancelled", "expired", "CANCELLED", "CANCELLED"],
++    ["cancelled", "by_payer", "CANCELLED", "CANCELLED"],
++    ["cancelled", "by_collector", "CANCELLED", "CANCELLED"],
++    ["rejected", "bank_error", "REJECTED", "CANCELLED"],
++    ["pending", "pending_waiting_transfer", "PENDING", "PENDING_PAYMENT"],
++    ["in_process", "pending_contingency", "IN_PROCESS", "PENDING_PAYMENT"],
++    ["authorized", "pending_capture", "IN_PROCESS", "PENDING_PAYMENT"],
++    ["in_mediation", "pending", "IN_PROCESS", "PENDING_PAYMENT"],
++    ["refunded", "refunded", "REFUNDED", "REFUNDED"],
++    ["charged_back", "settled", "REFUNDED", "REFUNDED"],
++  ])("%s / %s sem valor liquidado não fica indevidamente pendente", async (status, detail, paymentStatus, orderStatus) => {
++    Object.assign(payment, { status, status_detail: detail, transaction_amount: null, shipping_amount: null, transaction_details: { total_paid_amount: 0 } });
++    await POST(notification({ status: "approved" }));
++    expect(order).toMatchObject({ paymentStatus, status: orderStatus, paidAt: null, mercadoPagoPaymentStatusDetail: detail });
++    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(false);
++  });
++
++  it("não expira Pix pendente pelo relógio local", async () => {
++    Object.assign(payment, { status: "pending", status_detail: "pending_waiting_transfer", date_of_expiration: "2020-01-01T00:00:00Z" });
++    await POST(notification());
++    expect(order.status).toBe("PENDING_PAYMENT");
++  });
++
++  it.each([0, null])("aprova valor total consolidado sem somar frete novamente (%s)", async (shipping) => {
++    Object.assign(payment, { transaction_amount: 189, shipping_amount: shipping });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("APPROVED");
++  });
++
++  it("aceita desconto da API com bruto, cupom e total efetivamente pago comprovados", async () => {
++    Object.assign(payment, { coupon_amount: 10, transaction_details: { total_paid_amount: 179 } });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("APPROVED");
++    expect(order.total).toBe(189);
++  });
++
++  it.each([
++    { transaction_amount: 19 }, { shipping_amount: 168 }, { shipping_amount: 338 },
++    { transaction_amount: 189, shipping_amount: 169 },
++    { coupon_amount: 10, transaction_details: { total_paid_amount: 178 } },
++    { coupon_amount: 10, transaction_details: null },
++    { transaction_amount: 20.001 },
++    { currency_id: "USD" }, { collector_id: 999999 }, { live_mode: false },
++    { external_reference: "NOMA-OTHER" }, { external_reference: "NOMA-BR86FA0CF18D514907 " },
++    { id: 123 }, { preference_id: "other" }, { metadata: { noma_order_id: "other" } },
++    { date_last_updated: null }, { status: "invented_status" },
++  ])("não libera aprovação com divergência: %j", async (overrides) => {
++    Object.assign(payment, overrides);
++    // The order lookup represents a real unique-index lookup in these cases.
++    mocks.db.order.findUnique.mockImplementation(async ({ where }) => where.externalReference && where.externalReference !== order.externalReference ? null : { ...order });
++    await POST(notification());
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++    expect(order.paymentStatus).toBe("PENDING");
++  });
++
++  it("exige vendedor configurado", async () => {
++    mocks.env.MERCADO_PAGO_SELLER_USER_ID = undefined;
++    const result = await applyMercadoPagoPaymentUpdate("184917529355");
++    expect(result).toMatchObject({ updated: false, reason: "missing_expected_seller" });
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++  });
++
++  it("notificação duplicada escreve uma vez e confirma uma única compra", async () => {
++    await POST(notification());
++    await POST(notification());
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    expect(mocks.db.order.updateMany).toHaveBeenCalledTimes(1);
++    expect(mocks.db.nomaPurchaseIntentEvent.create).toHaveBeenCalledTimes(1);
++  });
++
++  it("nova versão aprovada avança evidência e bloqueia mediação antiga", async () => {
++    await POST(notification());
++    payment.date_last_updated = "2026-10-29T14:00:00Z";
++    await POST(notification());
++    Object.assign(payment, { status: "in_mediation", date_last_updated: "2026-10-29T13:00:00Z" });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("APPROVED");
++    expect(order.mercadoPagoPaymentUpdatedAt?.toISOString()).toBe("2026-10-29T14:00:00.000Z");
++    expect(mocks.db.nomaPurchaseIntentEvent.create).toHaveBeenCalledTimes(1);
++  });
++
++  it("versões contraditórias com mesmo timestamp não alteram o pedido", async () => {
++    await POST(notification());
++    payment.status = "in_mediation";
++    const response = await POST(notification());
++    expect(await response.json()).toMatchObject({ updated: false, reason: "conflicting_payment_update" });
++    expect(order.paymentStatus).toBe("APPROVED");
++  });
++
++  it("reconcilia evidência ausente de pedido legado sem repetir compra nem regredir expedição", async () => {
++    Object.assign(order, { paymentStatus: "APPROVED", status: "SHIPPED", mercadoPagoPaymentId: "184917529355", paidAt: new Date(SOURCE_DATE) });
++    expect(await inspectMercadoPagoPaymentReconciliation(order.publicOrderNumber, "184917529355")).toMatchObject({ ready: true });
++    await POST(notification());
++    expect(order.status).toBe("SHIPPED");
++    expect(order.mercadoPagoPaymentStatus).toBe("approved");
++    expect(mocks.db.nomaPurchaseIntentEvent.create).not.toHaveBeenCalled();
++  });
++
++  it("cancelamento de outra tentativa não cancela um pedido já pago", async () => {
++    await POST(notification());
++    Object.assign(payment, { id: 456, status: "cancelled", date_last_updated: "2026-10-29T14:00:00Z" });
++    expect(await applyMercadoPagoPaymentUpdate("456")).toMatchObject({ updated: false, reason: "out_of_order_payment_update" });
++    expect(order.paymentStatus).toBe("APPROVED");
++  });
++
++  it("tentativa cancelada não substitui outra tentativa pendente vinculada", async () => {
++    Object.assign(order, { mercadoPagoPaymentId: "123", mercadoPagoPaymentStatus: "pending" });
++    payment.status = "cancelled";
++    expect(await applyMercadoPagoPaymentUpdate("184917529355")).toMatchObject({ updated: false, reason: "different_payment_in_progress" });
++    expect(order.mercadoPagoPaymentId).toBe("123");
++  });
++
++  it("reembolso confirmado prevalece sobre aprovação antiga", async () => {
++    await POST(notification());
++    Object.assign(payment, { status: "refunded", date_last_updated: "2026-10-29T14:00:00Z" });
++    await POST(notification());
++    Object.assign(payment, { status: "approved", date_last_updated: SOURCE_DATE });
++    await POST(notification());
++    expect(order.status).toBe("REFUNDED");
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(false);
++  });
++
++  it("reembolso parcial posterior bloqueia expedição mesmo mantendo status approved na API", async () => {
++    await POST(notification());
++    Object.assign(payment, { status_detail: "partially_refunded", transaction_amount_refunded: 10, date_last_updated: "2026-10-29T14:00:00Z" });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("REFUNDED");
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(false);
++  });
++
++  it("mediação nova bloqueia pedido aprovado e aprovação antiga não o reabre", async () => {
++    await POST(notification());
++    Object.assign(payment, { status: "in_mediation", date_last_updated: "2026-10-29T14:00:00Z" });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("IN_PROCESS");
++    Object.assign(payment, { status: "approved", date_last_updated: SOURCE_DATE });
++    await POST(notification());
++    expect(order.paymentStatus).toBe("IN_PROCESS");
++  });
++
++  it("resolver mediação de pedido já enviado não libera segunda expedição", async () => {
++    await POST(notification());
++    order.status = "SHIPPED";
++    Object.assign(payment, { status: "in_mediation", date_last_updated: "2026-10-29T14:00:00Z" });
++    await POST(notification());
++    expect(order).toMatchObject({ paymentStatus: "IN_PROCESS", status: "SHIPPED" });
++    Object.assign(payment, { status: "approved", date_last_updated: "2026-10-29T15:00:00Z" });
++    await POST(notification());
++    expect(order).toMatchObject({ paymentStatus: "APPROVED", status: "SHIPPED" });
++    expect(canReleaseOrderForShipping(order as Parameters<typeof canReleaseOrderForShipping>[0])).toBe(false);
++  });
++
++  it("não perde conflito concorrente: responde 503 para permitir nova tentativa", async () => {
++    mocks.db.order.updateMany.mockResolvedValue({ count: 0 });
++    const response = await POST(notification());
++    expect(response.status).toBe(503);
++    expect(order.paymentStatus).toBe("PENDING");
++  });
++
++  it("API temporariamente indisponível: nenhuma escrita; reenvio confirma pela API", async () => {
++    fetchMock.mockResolvedValueOnce(Response.json({ error: "temporary" }, { status: 503 }));
++    expect((await POST(notification())).status).toBe(500);
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++    expect((await POST(notification())).status).toBe(200);
++    expect(order.paymentStatus).toBe("APPROVED");
++  });
++
++  it.each(["missing", "forged", "tampered_id"])("falsificação %s não chega à API ou banco", async (attack) => {
++    const request = notification();
++    if (attack === "missing") request.headers.delete("x-signature");
++    if (attack === "forged") request.headers.set("x-signature", `ts=1793289600,v1=${"0".repeat(64)}`);
++    const response = await POST(attack === "tampered_id" ? new NextRequest(request.url.replace("184917529355", "184917529356"), { method: "POST", headers: request.headers }) : request);
++    expect(response.status).toBe(401);
++    expect(fetchMock).not.toHaveBeenCalled();
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++  });
++
++  it("status forjado no corpo não substitui o status da API", async () => {
++    payment.status = "cancelled";
++    await POST(notification({ status: "approved", transaction_amount: 189 }));
++    expect(order.status).toBe("CANCELLED");
++  });
++
++  it("dry-run de Pix expirado mostra cancelamento sem escrever", async () => {
++    Object.assign(payment, { status: "cancelled", status_detail: "expired", transaction_details: { total_paid_amount: 0 } });
++    expect(await inspectMercadoPagoPaymentReconciliation(order.publicOrderNumber, "184917529355")).toMatchObject({ ready: true, nextOrderStatus: "CANCELLED" });
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++  });
++
++  it("busca por referência é somente descoberta e não confirma pagamento", async () => {
++    fetchMock.mockResolvedValueOnce(Response.json({ paging: { total: 1 }, results: [payment] }));
++    expect(await searchMercadoPagoPaymentIds(order.externalReference)).toEqual(["184917529355"]);
++    expect(mocks.db.order.updateMany).not.toHaveBeenCalled();
++  });
++
++  it("busca incompleta falha fechado", async () => {
++    fetchMock.mockResolvedValueOnce(Response.json({ paging: { total: 101 }, results: [payment] }));
++    await expect(searchMercadoPagoPaymentIds(order.externalReference)).rejects.toMatchObject({ code: "payment_search_incomplete" });
++  });
++
++  it("logs de erro não reproduzem texto potencialmente sensível do provedor", () => {
++    const error = new MercadoPagoApiError("preference_create_failed", 400, { message: "sensitive-text", error: "sensitive-text", status: 400, cause: [] });
++    expect(safeMercadoPagoErrorLog(error)).toEqual({ code: "preference_create_failed", status: 400 });
++  });
++});
++
++function notification(extra: Record<string, unknown> = {}) {
++  const ts = "1793289600";
++  const signature = createHmac("sha256", secret).update(`id:184917529355;request-id:simulated-request;ts:${ts};`).digest("hex");
++  return new NextRequest("https://noma.test/api/webhooks/mercado-pago?data.id=184917529355&type=payment", {
++    method: "POST", headers: { "content-type": "application/json", "x-request-id": "simulated-request", "x-signature": `ts=${ts},v1=${signature}` },
++    body: JSON.stringify({ type: "payment", data: { id: "184917529355" }, ...extra }),
++  });
++}
+--- /dev/null
++++ b/tests/mercado-pago-reconciliation-cli.test.ts
+@@ -0,0 +1,66 @@
++import { describe, expect, it, vi } from "vitest";
++import { parsePaymentReconciliationArgs, runPaymentReconciliation } from "@/lib/mercado-pago-reconciliation-cli";
++
++function dependencies() {
++  return {
++    inspect: vi.fn().mockResolvedValue({ ready: true, nextPaymentStatus: "CANCELLED", nextOrderStatus: "CANCELLED" }),
++    apply: vi.fn().mockResolvedValue({ updated: true }),
++    discover: vi.fn().mockResolvedValue(["123"]),
++  };
++}
++
++describe("explicit, bounded operational reconciliation", () => {
++  it.each([
++    [], ["--apply", "BRTEST", "123"], ["--apply", "BRTEST", "123", "confirm:OTHER:123"],
++    ["--apply", "BRTEST"], ["--check", "BRTEST", "invalid"],
++    ["--check", "BRTEST", "123", "extra"], ["--check", "BRTEST", "123", "", "extra"],
++  ].map((args) => ({ args })))("rejects unsafe or ambiguous command arguments: %j", ({ args }) => {
++    expect(() => parsePaymentReconciliationArgs(args)).toThrow();
++  });
++
++  it("check with exact pair cannot write", async () => {
++    const deps = dependencies();
++    await runPaymentReconciliation(parsePaymentReconciliationArgs(["--check", "BRTEST", "123"]), deps);
++    expect(deps.inspect).toHaveBeenCalledWith("BRTEST", "123");
++    expect(deps.discover).not.toHaveBeenCalled();
++    expect(deps.apply).not.toHaveBeenCalled();
++  });
++
++  it("discovers missing payment ID by order but still inspects official payment", async () => {
++    const deps = dependencies();
++    await runPaymentReconciliation(parsePaymentReconciliationArgs(["--check", "BRTEST"]), deps);
++    expect(deps.discover).toHaveBeenCalledWith("BRTEST");
++    expect(deps.inspect).toHaveBeenCalledWith("BRTEST", "123");
++    expect(deps.apply).not.toHaveBeenCalled();
++  });
++
++  it.each([[], ["123", "456"]].map((candidates) => ({ candidates })))("does not select a payment from ambiguous or empty search: %j", async ({ candidates }) => {
++    const deps = dependencies();
++    deps.discover.mockResolvedValue(candidates);
++    const result = await runPaymentReconciliation(parsePaymentReconciliationArgs(["--check", "BRTEST"]), deps);
++    expect(result).toMatchObject({ ready: false });
++    expect(deps.inspect).not.toHaveBeenCalled();
++    expect(deps.apply).not.toHaveBeenCalled();
++  });
++
++  it("requires exact pair confirmation and fetches again on application", async () => {
++    const deps = dependencies();
++    await runPaymentReconciliation(parsePaymentReconciliationArgs(["--apply", "BRTEST", "123", "confirm:BRTEST:123"]), deps);
++    expect(deps.inspect).toHaveBeenCalledBefore(deps.apply);
++    expect(deps.apply).toHaveBeenCalledWith("BRTEST", "123");
++  });
++
++  it("failed inspection never applies", async () => {
++    const deps = dependencies();
++    deps.inspect.mockResolvedValue({ ready: false });
++    await runPaymentReconciliation(parsePaymentReconciliationArgs(["--apply", "BRTEST", "123", "confirm:BRTEST:123"]), deps);
++    expect(deps.apply).not.toHaveBeenCalled();
++  });
++
++  it("temporary API failure cannot become approval", async () => {
++    const deps = dependencies();
++    deps.inspect.mockRejectedValue(new Error("temporary"));
++    await expect(runPaymentReconciliation(parsePaymentReconciliationArgs(["--check", "BRTEST", "123"]), deps)).rejects.toThrow("temporary");
++    expect(deps.apply).not.toHaveBeenCalled();
++  });
++});
+--- /dev/null
++++ b/docs/MERCADO-PAGO-SINCRONIZACAO-20261030.md
+@@ -0,0 +1,224 @@
++# Sincronização Mercado Pago — revisão de 30/10/2026
++
++Implementada em `/home/mikaelz/MG`. Sem deploy, migração aplicada, acesso a
++credenciais, leitura de `.env`, consulta ao Neon ou operação comercial. Todos os
++pagamentos dos testes são objetos simulados, inclusive quando usam os
++identificadores fornecidos para reproduzir o caso de referência.
++
++## Causa e evidências
++
++- No commit base `8917845`, `applyMercadoPagoPaymentUpdate` em `lib/orders.ts`
++  comparava `payment.transaction_amount` diretamente com `order.total` **antes
++  de processar qualquer estado**. Quando a API separa produto e frete, R$ 20
++  não coincide com R$ 189, e a função retorna `amount_mismatch` sem atualizar o
++  pedido, mesmo em cancelamento. Verificação reproduzível, somente Git:
++  `git show 8917845:lib/orders.ts`.
++- O worktree `MG-release-web`, HEAD `6350f8e`, já contém a correção anterior do
++  commit `24f1d53`. No início desta tarefa, seus arquivos centrais de pagamentos
++  e os deste diretório eram equivalentes, salvo espaços finais. Essa correção
++  foi aproveitada. O worktree de release permaneceu intacto.
++- A correção anterior ainda exigia valores de liquidação para **todos** os
++  estados. Por exemplo, `total_paid_amount=0` em Pix cancelado podia impedir o
++  cancelamento local. Também rejeitava todo cupom, convertia estados desconhecidos
++  em pendente e não persistia a versão oficial do pagamento.
++- Não havia comando geral para recuperar pedidos sem notificação. O comando
++  antigo em `scripts/dev-db/` contém outro par fixo de pedido/pagamento; ele não
++  foi executado nem substituído.
++- O Admin consulta `Order` no banco e exibe seus estados. Não consulta o Mercado
++  Pago nem recupera notificações ao abrir a lista. Não existe ação de expedição
++  no Admin atual; a única atribuição de `PAID` neste fluxo é feita pelo serviço
++  após validar a resposta da API.
++
++**Limite da investigação:** não foi consultado o pagamento real `184917529355`,
++nem o registro real de `NOMA-BR86FA0CF18D514907`, nem os logs privados ou o painel.
++A comparação incorreta e os bloqueios são comprovados no código e por testes;
++não se pode afirmar qual notificação daquele pagamento chegou à produção ou
++qual erro ocorreu nela sem essas evidências adicionais.
++
++## Fluxo e correção
++
++1. Checkout valida oferta, quantidade e cotação existente; persiste produto,
++   frete, total, `externalReference` e chave de idempotência no pedido pendente.
++2. Preferência recebe os itens, `shipments.cost`, a referência persistida e
++   `notification_url`, construída a partir de `NEXT_PUBLIC_SITE_URL`. O ID da
++   preferência fica no pedido. Esta tarefa não altera preços ou cálculo de frete.
++3. Webhook exige `data.id` na query, `x-request-id` e HMAC-SHA256 válido em
++   `x-signature`. Rejeita IDs contraditórios e duplicados. Nenhum estado enviado
++   no corpo ou na URL é usado como confirmação financeira. IPN legado sem
++   assinatura verificável não é aceito como substituto de Webhook.
++4. Após autenticar a notificação, o serviço faz exclusivamente
++   `GET /v1/payments/{id}`, sem cache, sem redirects e com timeout de 10 segundos.
++   Exige ID exato, referência externa exata, vendedor configurado, ambiente,
++   moeda BRL e consistência de preferência/metadata quando presentes.
++5. Aprovação exige composição monetária em centavos. Aceita `20 + 169 = 189`
++   e o total consolidado `189` com frete zero/ausente no Payment. Rejeita frete
++   duplicado, valores fracionários inválidos, insuficiência e ajustes não
++   comprovados. O subtotal já contém o preço de venda efetivo do checkout.
++   Cupons declarados na API só são aceitos com bruto compatível com o pedido e
++   `total_paid_amount + coupon_amount >= total`; cupom sem essa prova é recusado.
++   Juros não substituem o principal nem o frete. O total local não é alterado.
++6. Estados que não liberam pagamento dispensam campos de liquidação, mantendo
++   as validações de identidade e vínculo. Assim, um cancelamento confirmado não
++   fica bloqueado porque o total efetivamente pago é zero.
++7. O serviço persiste status original, detalhe e `date_last_updated` oficial.
++   Rejeita snapshots antigos e versões contraditórias. A atualização condicional
++   compara estado, Payment ID, versão oficial e `updatedAt` local; relê o pedido
++   em conflitos. Após três conflitos, responde 503 para permitir reenvio.
++   Indisponibilidade da API também responde erro, sem escrita financeira.
++8. Uma notificação de outra tentativa não cancela um pedido pago nem substitui
++   arbitrariamente outra tentativa pendente. Uma nova aprovação integral válida
++   pode recuperar um pedido antes rejeitado/cancelado. Um reembolso prevalece
++   sobre aprovações atrasadas. Duplicatas não repetem a transição ou o evento de
++   compra. Evidência mais nova pode ser atualizada sem mudar o estado comercial.
++9. `canReleaseOrderForShipping` exige aprovação, Payment ID, data de pagamento e
++   evidência oficial persistida. É o contrato obrigatório para uma futura ação
++   de expedição; hoje não existe integração de despacho a conectar. Pedidos em
++   mediação ou com reembolso ficam bloqueados. Atualizar evidência de um pedido
++   já enviado não regride seu estado para `PAID`.
++
++| Estado oficial de Payment | Pagamento local | Pedido local |
++| --- | --- | --- |
++| `approved`, sem reembolso | `APPROVED` | `PAID`, preservando expedição já registrada |
++| `pending` | `PENDING` | `PENDING_PAYMENT` |
++| `authorized`, `in_process`, `in_mediation` | `IN_PROCESS` | `PENDING_PAYMENT`; mediação preserva expedição física existente |
++| `rejected` | `REJECTED` | `CANCELLED` |
++| `cancelled`, inclusive detalhe `expired` | `CANCELLED` | `CANCELLED` |
++| `refunded`, `charged_back` | `REFUNDED` | `REFUNDED` |
++| `approved` com reembolso parcial comprovado | `REFUNDED` | `REFUNDED`, bloqueio conservador |
++| Desconhecido | Sem alteração; motivo registrado | Sem alteração |
++
++Expiração do Pix usa o estado real `cancelled` com detalhe `expired`; não se
++inventa um status de Payment por conta do relógio local. O schema atual não tem
++enum de reembolso parcial: o bloqueio usa `REFUNDED`, preservando o status/detalhe
++original para distinguir o caso. Não representa cálculo de restituição integral.
++
++## Reconciliação segura, preparada mas não executada
++
++O novo `scripts/reconcile-mercado-pago.ts` recebe o número público do pedido
++**sem** o prefixo `NOMA-`. Não lê `.env` automaticamente: as variáveis devem ser
++injetadas por um mecanismo seguro, sem valores em argumentos, histórico ou logs.
++Exige banco, token, vendedor e ambiente explícitos. Não há nova rota pública.
++
++Somente consulta e simulação, para execução futura autorizada:
++
++```bash
++node --conditions=react-server --import tsx scripts/reconcile-mercado-pago.ts \
++  --check BR86FA0CF18D514907 184917529355
++```
++
++Sem Payment ID, `--check BR86FA0CF18D514907` descobre candidatos pela referência
++persistida usando `GET /v1/payments/search`. Só prossegue automaticamente quando
++há um único candidato e a resposta está completa. Múltiplos candidatos exigem
++seleção explícita; a busca nunca prova pagamento. Cada candidato escolhido é
++consultado pelo seu ID e validado pelo mesmo serviço do Webhook.
++
++Depois de analisar a simulação e obter autorização específica para alterar
++aquele pedido, o modo de aplicação exige confirmação do par exato:
++
++```bash
++node --conditions=react-server --import tsx scripts/reconcile-mercado-pago.ts \
++  --apply BR86FA0CF18D514907 184917529355 \
++  confirm:BR86FA0CF18D514907:184917529355
++```
++
++A aplicação consulta novamente a API e revalida o estado local; não reaproveita
++uma fotografia de simulação nem aceita estado/valor fornecido pelo operador.
++Pode confirmar pagamento e gerar evento de compra se a API comprovar aprovação.
++**Nenhum dos comandos acima foi executado contra serviços reais nesta tarefa.**
++É uma ferramenta operacional por pedido; agendamento automático em produção
++não foi configurado. Pagamentos sem notificação exigem essa reconciliação.
++
++## Produção e painel do Mercado Pago
++
++Consulta pública sem escrita em 30/10/2026:
++`OPTIONS https://www.nomarooms.com/api/webhooks/mercado-pago` respondeu HTTP 204,
++sem redirecionamento. Isso confirma a rota acessível, não a versão implantada,
++a configuração privada ou o processamento de um pagamento.
++
++Antes de publicar, conferir na aplicação e vendedor corretos do Mercado Pago:
++
++- Webhooks em modo produção com evento **Pagamentos / payment** e URL
++  `https://www.nomarooms.com/api/webhooks/mercado-pago`.
++- O segredo gerado nessa aplicação deve corresponder a
++  `MERCADO_PAGO_WEBHOOK_SECRET` no ambiente publicado. Não compartilhar seu valor.
++- `NEXT_PUBLIC_SITE_URL=https://www.nomarooms.com`, ambiente
++  `MERCADO_PAGO_CREDENTIAL_ENVIRONMENT=production`, vendedor em
++  `MERCADO_PAGO_SELLER_USER_ID` e token da mesma conta. O vendedor agora é
++  obrigatório para processar atualizações; ausência retorna 503 para reenvio.
++- Conferir a `notification_url` das preferências históricas por leitura
++  autorizada: a URL passada na preferência tem precedência sobre a do painel.
++  Corrigir o painel não altera automaticamente preferências antigas.
++- Examinar histórico de entregas do pagamento de referência: respostas
++  400/401/500/503, ausência de `data.id`, IPN legado, segredo e domínio incorretos.
++  Registrar apenas códigos e identificadores necessários, nunca cabeçalhos
++  completos, token, segredo ou payload com dados pessoais.
++- Fazer simulações somente contra ambiente isolado com dados simulados. Não
++  usar o simulador do painel de produção com o ID de um pagamento real: a rota
++  consulta esse pagamento e pode atualizar o pedido real.
++
++O painel e variáveis privadas **não foram acessados**. Esses itens são
++verificações operacionais pendentes, não configurações já confirmadas.
++
++## Testes e revisão
++
++- Suíte completa Vitest: **488 aprovados, 1 ignorado** (importação externa ao vivo, já ignorada no projeto).
++- Inclui HMAC real, API simulada e persistência condicional simulada: Pix
++  aprovado/expirado/cancelado, rejeição, pendência, autorização, mediação,
++  reembolso, chargeback, cupom, divergências, falsificação, duplicata,
++  concorrência, versões antigas e falha temporária da API.
++- `tsc --noEmit`, ESLint completo e validação Prisma: aprovados.
++- Prisma Client gerado localmente com configuração temporária explícita sem
++  importar dotenv. Nenhuma migração ou consulta ao banco foi executada.
++- Build de produção e integração com PostgreSQL real não foram executados.
++  Os testes desabilitam carregamento de arquivos `.env` (`envDir: false`).
++
++Arquivos desta correção:
++
++- `lib/orders.ts`, `lib/mercado-pago.ts`;
++- `app/api/webhooks/mercado-pago/route.ts`;
++- `lib/mercado-pago-reconciliation-cli.ts`, `scripts/reconcile-mercado-pago.ts`;
++- `prisma/schema.prisma` e migração `20261030000000_mercado_pago_payment_evidence`;
++- `tests/orders.test.ts`, `tests/mercado-pago-test-environment.test.ts`;
++- `tests/mercado-pago-sync.test.ts`, `tests/mercado-pago-reconciliation-cli.test.ts`;
++- este relatório e `docs/reviews/mercado-pago-sync-20261030.patch`.
++
++As demais alterações já presentes no diretório foram preservadas. O patch de
++revisão é contra `6350f8e` do worktree de release e inclui também os pré-requisitos
++já existentes aqui: migrações `20261018000000_order_status_credentials` e
++`20261020000000_checkout_channel`, além de `envDir: false` nos testes. Esses
++pré-requisitos não foram criados nesta tarefa. Não inclui catálogo ou Android.
++
++## Publicação posterior à aprovação
++
++1. Revisar o patch de pagamentos em branch/worktree isolado a partir de
++   `6350f8e`. Não publicar todo o diretório MG: ele já contém outras alterações.
++   Preservar os commits anteriores de reconciliação e dependências do release.
++   Validar `git apply --check` antes de aplicar o patch.
++2. Validar migrações já aplicadas no banco por leitura autorizada. O release
++   antigo contém campos de credencial de consulta e canal sem suas migrações;
++   incluir os dois pré-requisitos citados. Se já foram aplicados fora do histórico,
++   revisar e regularizar o histórico antes de executar qualquer DDL. Não usar
++   `db push`, reset, seed ou migração destrutiva em produção.
++3. Em staging isolado, aplicar a cadeia aprovada, gerar Prisma Client, executar
++   testes/typecheck/lint e build. Exercitar Webhook com API/dados simulados,
++   incluindo reenvio após falha e disputa posterior à aprovação.
++4. Confirmar configurações de produção no painel/gerenciador de segredos, sem
++   revelar valores. Planejar backup, janela e rollback; solicitar a aprovação
++   de publicação com esse resultado concreto.
++5. Só depois da aprovação, aplicar a migração aditiva revisada antes de liberar
++   o novo código. As três colunas de evidência são opcionais; pedidos antigos
++   não são alterados por essa migração. Publicar manualmente o release validado.
++6. Monitorar códigos/motivos de Webhook, latência e falhas de assinatura/API.
++   Reconciliar o pedido histórico primeiro em `--check`; obter autorização
++   específica antes de `--apply`. Publicar a correção não corrige automaticamente
++   todos os pedidos históricos.
++7. Em rollback, retornar ao código anterior e manter as colunas aditivas.
++   Não desfazer pagamentos/estados ou remover colunas para reverter a aplicação.
++
++Referências oficiais consultadas:
++
++- [Notificações Checkout Pro e assinatura](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/payment-notifications).
++- [Estados e detalhes de pagamentos](https://www.mercadopago.com.br/developers/pt/docs/checkout-api-payments/response-handling/query-results?scope=prod).
++- [Consulta de pagamento e versão oficial](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/get-payment/get).
++- [Busca de pagamentos por referência](https://www.mercadopago.com.br/developers/en/reference/online-payments/subscriptions/search-payments/get).
++- [IPN e migração para Webhooks](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-orders/resources/notifications/ipn).
