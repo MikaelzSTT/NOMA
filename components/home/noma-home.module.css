@@ -973,6 +973,49 @@
   gap: clamp(0.85rem, 1.25vw, 1.25rem);
 }
 
+.productVideoBanner {
+  width: 100%;
+  aspect-ratio: 3 / 1;
+  grid-column: 1 / -1;
+  margin-block: clamp(1.5rem, 3vw, 3.5rem);
+  overflow: hidden;
+  background: #241f1a;
+}
+
+.productVideoBanner video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  pointer-events: none;
+}
+
+.productVideoMobile {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .productVideoDesktop {
+    display: none;
+  }
+
+  .productVideoMobile {
+    display: block;
+    width: 100vw;
+    height: calc((100vw - 4rem) / 3);
+    margin-block: calc(clamp(4rem, 6vw, 7rem) + clamp(1.5rem, 3vw, 3.5rem));
+    margin-inline: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .productVideoMobile {
+    height: calc((100vw - 2rem) * 9 / 16);
+    margin-block: calc(1.65rem + 1.25rem);
+  }
+}
+
 @media (min-width: 641px) {
   .storeProductGrid.featuredProductGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -982,6 +1025,10 @@
 }
 
 @media (min-width: 901px) {
+  .productGridContinuation {
+    margin-top: clamp(3rem, 4vw, 5rem);
+  }
+
   .storeProductGrid.featuredProductGrid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     column-gap: clamp(0.75rem, 1vw, 1.25rem);
